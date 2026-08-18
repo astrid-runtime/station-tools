@@ -15,3 +15,7 @@ the PR validator also scans file names and contents and fails closed.
 Raw DER and other key containers are rejected even when renamed or placed in a
 benign-looking directory. Only the documented public text/JSON configuration
 files belong here.
+
+While the protected PR workflow says `STATION_ACTIVATED: false`, keep only this
+README, `.gitignore`, and the unchanged placeholder `station.toml.example`.
+Adding `station.toml` or `trust-root.json` in inactive mode fails closed.

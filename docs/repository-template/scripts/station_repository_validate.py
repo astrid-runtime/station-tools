@@ -76,6 +76,29 @@ ROOT_TEXT_FILES = {
 TRUST_ROLES = ("root", "timestamp", "snapshot", "targets")
 TOOL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ROOT_FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+SCAFFOLD_CONFIG = {
+    "schema": "station-config-v1",
+    "station_id": "REPLACE_STATION_ID",
+    "pages_base_url": "https://REPLACE_OWNER.github.io/REPLACE_REPOSITORY/v1",
+    "release_base_url": "https://github.com/REPLACE_OWNER/REPLACE_REPOSITORY/releases",
+    "trust": {
+        "root_fingerprint": "sha256:REPLACE_WITH_64_LOWERCASE_HEX",
+        "root_threshold": 2,
+    },
+    "tool": {
+        "repository": "https://github.com/REPLACE_OWNER/REPLACE_STATION_TOOL.git",
+        "commit": "REPLACE_WITH_40_HEX_STATION_TOOL_COMMIT",
+    },
+}
+SCAFFOLD_CONTENT_ROOTS = {
+    "artifacts",
+    "events",
+    "namespaces",
+    "packages",
+    "records",
+    "release-records",
+    "releases",
+}
 
 
 class ValidationFailure(Exception):
@@ -474,6 +497,69 @@ def _https_url(value: Any, field: str, *, pages: bool = False) -> str:
     return value
 
 
+def _scaffold(root: Path, paths: Iterable[Path]) -> list[ValidationFailure]:
+    """Validate an explicitly inactive repository without weakening activation."""
+    failures: list[ValidationFailure] = []
+    for relative in ("config/station.toml", "config/trust-root.json"):
+        if (root / relative).exists():
+            failures.append(
+                ValidationFailure(
+                    "scaffold_activation_material",
+                    relative,
+                    "inactive scaffold may not contain activated configuration or trust material",
+                )
+            )
+    for path in paths:
+        relative = path.relative_to(root).as_posix()
+        if relative.split("/", 1)[0] in SCAFFOLD_CONTENT_ROOTS:
+            failures.append(
+                ValidationFailure(
+                    "scaffold_content",
+                    relative,
+                    "inactive scaffold content roots must remain empty",
+                )
+            )
+    example_path = root / "config" / "station.toml.example"
+    if not example_path.is_file():
+        failures.append(
+            ValidationFailure(
+                "scaffold_placeholder_missing",
+                "config/station.toml.example",
+                "inactive scaffold requires the fail-closed example configuration",
+            )
+        )
+        return failures
+    try:
+        data = example_path.read_bytes()
+        if len(data) > MAX_FILE_BYTES:
+            raise ValidationFailure(
+                "file_too_large",
+                "config/station.toml.example",
+                "scaffold configuration exceeds size limit",
+            )
+        example = tomllib.loads(data.decode("utf-8"))
+    except ValidationFailure as failure:
+        failures.append(failure)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        failures.append(
+            ValidationFailure(
+                "scaffold_placeholder_invalid",
+                "config/station.toml.example",
+                str(exc),
+            )
+        )
+    else:
+        if example != SCAFFOLD_CONFIG:
+            failures.append(
+                ValidationFailure(
+                    "scaffold_placeholder_changed",
+                    "config/station.toml.example",
+                    "inactive scaffold must retain every exact REPLACE_* activation placeholder",
+                )
+            )
+    return failures
+
+
 def _config(
     root: Path,
     expected_station_id: str | None,
@@ -657,7 +743,7 @@ def _signed_metadata(root: Path, metadata_dir: Path) -> list[ValidationFailure]:
     return failures
 
 
-def validate(root: Path, base_ref: str | None, head_ref: str | None, require_signed: bool, protected_main: bool, metadata_dir: Path, expected_station_id: str | None = None, expected_pages_base_url: str | None = None, expected_tool_repository: str | None = None, expected_tool_sha: str | None = None, expected_root_fingerprint: str | None = None) -> list[ValidationFailure]:
+def validate(root: Path, base_ref: str | None, head_ref: str | None, require_signed: bool, protected_main: bool, metadata_dir: Path, expected_station_id: str | None = None, expected_pages_base_url: str | None = None, expected_tool_repository: str | None = None, expected_tool_sha: str | None = None, expected_root_fingerprint: str | None = None, scaffold: bool = False) -> list[ValidationFailure]:
     failures: list[ValidationFailure] = []
     paths = _files(root)
     failures.extend(_source_tree_allowlist(root, paths))
@@ -672,7 +758,25 @@ def validate(root: Path, base_ref: str | None, head_ref: str | None, require_sig
     failures.extend(_records(root, paths))
     failures.extend(_events(root, paths))
     failures.extend(_namespaces(root, paths))
-    failures.extend(_config(root, expected_station_id, expected_pages_base_url, expected_tool_repository, expected_tool_sha, expected_root_fingerprint))
+    expected = (
+        expected_station_id,
+        expected_pages_base_url,
+        expected_tool_repository,
+        expected_tool_sha,
+        expected_root_fingerprint,
+    )
+    if scaffold and (any(value is not None for value in expected) or require_signed or protected_main):
+        failures.append(
+            ValidationFailure(
+                "validation_mode_conflict",
+                "--scaffold",
+                "scaffold mode cannot accept activation expectations or signed-metadata modes",
+            )
+        )
+    elif scaffold:
+        failures.extend(_scaffold(root, paths))
+    else:
+        failures.extend(_config(root, *expected))
     if require_signed or protected_main:
         failures.extend(_signed_metadata(root, metadata_dir))
     return sorted(failures, key=lambda failure: (failure.path, failure.code, failure.message))
@@ -691,6 +795,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-tool-repository")
     parser.add_argument("--expected-tool-sha")
     parser.add_argument("--expected-root-fingerprint")
+    parser.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="require an explicitly inactive, empty, placeholder-preserving scaffold",
+    )
     parser.add_argument("--json", action="store_true", help="emit machine-readable result")
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -708,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
             args.expected_tool_repository,
             args.expected_tool_sha,
             args.expected_root_fingerprint,
+            args.scaffold,
         )
     except ValidationFailure as failure:
         failures = [failure]

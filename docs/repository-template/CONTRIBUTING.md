@@ -18,3 +18,9 @@ data. The workflow never executes candidate scripts, build scripts, or tools;
 only the base-owned validators and the protected, commit-pinned Station tool
 may execute. Full publication generation occurs only after merge on protected
 `main`.
+
+Before activation, ordinary documentation/governance PRs run in explicit
+base-owned scaffold mode. Do not add `config/station.toml`, a trust root,
+records, events, namespace claims, or artifacts, and do not replace the example
+placeholders. Activation and workflow/policy changes use the separately
+protected maintainer path.

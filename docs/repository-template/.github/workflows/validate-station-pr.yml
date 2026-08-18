@@ -20,6 +20,7 @@ jobs:
     env:
       # Replace these immutable, reviewed values in the protected base
       # workflow before enabling it. Candidate code cannot select them.
+      STATION_ACTIVATED: false
       STATION_TOOL_REPOSITORY: https://github.com/REPLACE_OWNER/REPLACE_STATION_TOOL.git
       STATION_TOOL_SHA: REPLACE_WITH_40_HEX_STATION_TOOL_COMMIT
       STATION_ID: REPLACE_STATION_ID
@@ -34,11 +35,13 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Install pinned Rust toolchain
+        if: env.STATION_ACTIVATED == 'true'
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: 1.88.0
 
       - name: Fetch the pinned station tool
+        if: env.STATION_ACTIVATED == 'true'
         run: |
           set -euo pipefail
           printf '%s' "${STATION_TOOL_SHA}" | grep -Eq '^[0-9a-f]{40}$'
@@ -57,7 +60,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          test "${STATION_ID}" != "REPLACE_STATION_ID"
+          case "${STATION_ACTIVATED}" in
+            true|false) ;;
+            *) echo "STATION_ACTIVATED must be exact true or false" >&2; exit 1 ;;
+          esac
           base_dir="$(mktemp -d "${RUNNER_TEMP}/station-base.XXXXXX")"
           head_dir="$(mktemp -d "${RUNNER_TEMP}/station-head.XXXXXX")"
           trap 'rm -rf -- "${base_dir}" "${head_dir}"' EXIT
@@ -69,6 +75,10 @@ jobs:
           test "$(git rev-parse refs/station-pr/head)" = "${HEAD_SHA}"
           protected_changes="$(git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" -- \
             '.github/workflows/**' \
+            '.github/CODEOWNERS' \
+            '.github/pull_request_template.md' \
+            'CONTRIBUTING.md' \
+            'SECURITY.md' \
             'scripts/check_dco.py' \
             'scripts/lint_repository_template.py' \
             'scripts/station_repository_validate.py')"
@@ -86,22 +96,39 @@ jobs:
             --no-same-owner --no-same-permissions --file=- --directory="${base_dir}"
           git archive --format=tar "${HEAD_SHA}" | tar --extract \
             --no-same-owner --no-same-permissions --file=- --directory="${head_dir}"
-          test -f "${head_dir}/config/station.toml"
-          test -f "${head_dir}/config/trust-root.json"
+          git diff --check "${BASE_SHA}" "${HEAD_SHA}" --
 
           # Both executables come from immutable base or the configured,
           # reviewed station-tools commit. Candidate scripts are inert data.
-          python3 "${GITHUB_WORKSPACE}/scripts/station_repository_validate.py" \
-            --root "${head_dir}" \
-            --expected-station-id "${STATION_ID}" \
-            --expected-pages-base-url "${STATION_PAGES_BASE_URL}" \
-            --expected-tool-repository "${STATION_TOOL_REPOSITORY}" \
-            --expected-tool-sha "${STATION_TOOL_SHA}" \
-            --expected-root-fingerprint "${STATION_ROOT_FINGERPRINT}" \
-            --json
-          "${RUNNER_TEMP}/station-tool/target/release/astrid-station-tool" validate \
-            --base "${base_dir}" \
-            --candidate "${head_dir}" \
-            --station-id "${STATION_ID}" \
-            --event-authorization curator-review \
-            --json
+          if [ "${STATION_ACTIVATED}" = "false" ]; then
+            test "${STATION_ID}" = "REPLACE_STATION_ID"
+            test "${STATION_TOOL_REPOSITORY}" = \
+              "https://github.com/REPLACE_OWNER/REPLACE_STATION_TOOL.git"
+            test "${STATION_TOOL_SHA}" = "REPLACE_WITH_40_HEX_STATION_TOOL_COMMIT"
+            test "${STATION_PAGES_BASE_URL}" = \
+              "https://REPLACE_OWNER.github.io/REPLACE_REPOSITORY/v1"
+            test "${STATION_ROOT_FINGERPRINT}" = \
+              "sha256:REPLACE_WITH_64_LOWERCASE_HEX"
+            python3 "${GITHUB_WORKSPACE}/scripts/station_repository_validate.py" \
+              --root "${base_dir}" --scaffold --json
+            python3 "${GITHUB_WORKSPACE}/scripts/station_repository_validate.py" \
+              --root "${head_dir}" --scaffold --json
+          else
+            test "${STATION_ID}" != "REPLACE_STATION_ID"
+            test -f "${head_dir}/config/station.toml"
+            test -f "${head_dir}/config/trust-root.json"
+            python3 "${GITHUB_WORKSPACE}/scripts/station_repository_validate.py" \
+              --root "${head_dir}" \
+              --expected-station-id "${STATION_ID}" \
+              --expected-pages-base-url "${STATION_PAGES_BASE_URL}" \
+              --expected-tool-repository "${STATION_TOOL_REPOSITORY}" \
+              --expected-tool-sha "${STATION_TOOL_SHA}" \
+              --expected-root-fingerprint "${STATION_ROOT_FINGERPRINT}" \
+              --json
+            "${RUNNER_TEMP}/station-tool/target/release/astrid-station-tool" validate \
+              --base "${base_dir}" \
+              --candidate "${head_dir}" \
+              --station-id "${STATION_ID}" \
+              --event-authorization curator-review \
+              --json
+          fi

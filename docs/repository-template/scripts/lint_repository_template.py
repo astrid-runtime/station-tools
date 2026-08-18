@@ -125,12 +125,29 @@ def main() -> int:
             fail(f"{workflow_name} must never check out candidate code")
     for protected in (
         "'.github/workflows/**'",
+        "'.github/CODEOWNERS'",
+        "'.github/pull_request_template.md'",
+        "'CONTRIBUTING.md'",
+        "'SECURITY.md'",
         "'scripts/check_dco.py'",
         "'scripts/lint_repository_template.py'",
         "'scripts/station_repository_validate.py'",
     ):
         if protected not in pr:
             fail(f"validate-station-pr.yml does not protect {protected}")
+    for scaffold_guard in (
+        "STATION_ACTIVATED: false",
+        "if: env.STATION_ACTIVATED == 'true'",
+        'case "${STATION_ACTIVATED}" in',
+        '--root "${base_dir}" --scaffold --json',
+        '--root "${head_dir}" --scaffold --json',
+        'test "${STATION_ID}" = "REPLACE_STATION_ID"',
+        'git diff --check "${BASE_SHA}" "${HEAD_SHA}" --',
+    ):
+        if scaffold_guard not in pr:
+            fail(f"validate-station-pr.yml lacks inactive-scaffold guard: {scaffold_guard}")
+    if pr.count("if: env.STATION_ACTIVATED == 'true'") != 2:
+        fail("validate-station-pr.yml must skip both Rust and station-tool setup while inactive")
     for required_presence in (
         'test -f "${head_dir}/config/station.toml"',
         'test -f "${head_dir}/config/trust-root.json"',

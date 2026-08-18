@@ -27,6 +27,16 @@ def signed_root(threshold: int) -> bytes:
 
 
 class RepositoryTemplateTests(unittest.TestCase):
+    def scaffold_files(self, extra: dict[str, bytes | str] | None = None) -> dict[str, bytes | str]:
+        files: dict[str, bytes | str] = {
+            "README.md": "# Inactive Station\n",
+            "config/station.toml.example": (
+                ROOT / "config" / "station.toml.example"
+            ).read_text(encoding="utf-8"),
+        }
+        files.update(extra or {})
+        return files
+
     def validate_tree(
         self, files: dict[str, bytes | str], extra_args: list[str] | None = None
     ) -> dict:
@@ -317,6 +327,64 @@ commit = "{'a' * 40}"
             deleted_root,
         )
 
+    def test_explicit_scaffold_accepts_docs_only_with_exact_placeholders(self) -> None:
+        result = self.validate_tree(self.scaffold_files(), ["--scaffold"])
+        self.assertTrue(result["ok"], result)
+
+        changed_example = self.scaffold_files()
+        changed_example["config/station.toml.example"] = str(
+            changed_example["config/station.toml.example"]
+        ).replace("REPLACE_STATION_ID", "community")
+        changed = self.validate_tree(changed_example, ["--scaffold"])
+        self.assertTrue(
+            any(
+                error["code"] == "scaffold_placeholder_changed"
+                for error in changed["errors"]
+            ),
+            changed,
+        )
+
+        missing = self.validate_tree({"README.md": "# docs\n"}, ["--scaffold"])
+        self.assertTrue(
+            any(
+                error["code"] == "scaffold_placeholder_missing"
+                for error in missing["errors"]
+            ),
+            missing,
+        )
+
+    def test_explicit_scaffold_rejects_activation_material_and_typed_content(self) -> None:
+        digest = "ab" + "0" * 62
+        cases: tuple[tuple[str, bytes | str, str], ...] = (
+            ("config/station.toml", "schema = 'station-config-v1'\n", "scaffold_activation_material"),
+            ("config/trust-root.json", "{}\n", "scaffold_activation_material"),
+            ("records/demo/name/1.0.0.json", "{}\n", "scaffold_content"),
+            ("events/0001.json", "{}\n", "scaffold_content"),
+            ("namespaces/demo.json", "{}\n", "scaffold_content"),
+            (f"artifacts/blake3/ab/{digest}.capsule", b"opaque", "scaffold_content"),
+        )
+        for relative, content, code in cases:
+            with self.subTest(relative=relative):
+                result = self.validate_tree(
+                    self.scaffold_files({relative: content}), ["--scaffold"]
+                )
+                self.assertFalse(result["ok"])
+                self.assertTrue(
+                    any(error["code"] == code for error in result["errors"]), result
+                )
+
+        conflict = self.validate_tree(
+            self.scaffold_files(),
+            ["--scaffold", "--expected-station-id", "community"],
+        )
+        self.assertTrue(
+            any(
+                error["code"] == "validation_mode_conflict"
+                for error in conflict["errors"]
+            ),
+            conflict,
+        )
+
     def test_pr_workflows_execute_only_base_owned_policy_and_pinned_tool(self) -> None:
         validation = (
             ROOT / ".github" / "workflows" / "validate-station-pr.yml"
@@ -337,7 +405,19 @@ commit = "{'a' * 40}"
             validation,
         )
         self.assertIn("toolchain: 1.88.0", validation)
+        self.assertIn("STATION_ACTIVATED: false", validation)
+        self.assertEqual(
+            validation.count("if: env.STATION_ACTIVATED == 'true'"), 2
+        )
+        self.assertIn('--root "${base_dir}" --scaffold --json', validation)
+        self.assertIn('--root "${head_dir}" --scaffold --json', validation)
         self.assertIn("python3 scripts/check_dco.py", dco)
+        publish = (
+            ROOT / ".github" / "workflows" / "publish-pages.yml"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("--scaffold", publish)
+        self.assertIn("test -f config/station.toml", publish)
+        self.assertIn("test -f config/trust-root.json", publish)
 
     def test_template_dco_policy_accepts_human_accountability_and_rejects_omission(
         self,

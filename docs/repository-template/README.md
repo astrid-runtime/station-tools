@@ -31,6 +31,19 @@ base/head archives as data. It executes only base-owned Python validators and
 the reviewed, commit-pinned Station tool. The station-tool build uses exact
 Rust 1.88.0, matching this workspace's declared minimum and locked graph.
 
+The copied template starts with the protected workflow value
+`STATION_ACTIVATED: false`. This explicit inactive mode permits documentation
+and governance PRs without a trust root, but only while `config/station.toml`
+and `config/trust-root.json` are absent, every publication/event/namespace and
+artifact root is empty, and `config/station.toml.example` retains every exact
+`REPLACE_*` placeholder. The base-owned workflow validates both base and head
+as scaffolds and does not fetch or execute a Station tool. Activation is a
+separately protected maintainer change: install the public configuration/root,
+replace the immutable workflow pins, and set `STATION_ACTIVATED: true`
+together. Activated PR validation then requires exact bindings and the pinned
+Station tool. Pages publication never has a scaffold mode and remains
+fail-closed until activation is complete.
+
 Configure the following repository controls before the first publication (the
 placeholder CODEOWNERS and pull-request checklist are included):
 
