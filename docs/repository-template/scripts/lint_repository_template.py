@@ -40,7 +40,7 @@ def main() -> int:
             fail(f"{workflow.name} must declare explicit permissions")
         if "gh api" in text or "api.github.com" in text or "github.rest" in text:
             fail(f"{workflow.name} must not use GitHub API for anonymous client data")
-        if "STATION_TOOL_SHA" not in text:
+        if workflow.name != "dco.yml" and "STATION_TOOL_SHA" not in text:
             fail(f"{workflow.name} must pin the external station tool by commit SHA")
         for stale in ("bin/station-tool", "validate-pr", "tuf verify", "tuf rotate-timestamp"):
             if stale in text:
@@ -53,6 +53,10 @@ def main() -> int:
             if not SHA_RE.fullmatch(ref):
                 fail(f"{workflow.name} has an unpinned action: {match.group(1)}@{ref}")
     pages = (root / ".github" / "workflows" / "publish-pages.yml").read_text(encoding="utf-8")
+    if "pull_request" in pages or "pull_request_target" in pages:
+        fail("publish-pages.yml must run only on protected push or manual dispatch")
+    if "${{ vars." in pages:
+        fail("publish-pages.yml identity and tool pins must be immutable reviewed values")
     if "needs: sign-pages" not in pages or "environment:" not in pages:
         fail("publish-pages.yml must deploy only after sign-pages verification with an Environment")
     if "upload-pages-artifact" not in pages or "deploy-pages" not in pages:
@@ -92,6 +96,8 @@ def main() -> int:
         if required not in pages:
             fail(f"publish-pages.yml is missing monotonic-bootstrap guard: {required}")
     pr = (root / ".github" / "workflows" / "validate-station-pr.yml").read_text(encoding="utf-8")
+    if "${{ vars." in pr:
+        fail("validate-station-pr.yml identity and tool pins must be immutable base values")
     if "cargo build --locked --release" not in pr or "target/release/astrid-station-tool" not in pr:
         fail("validate-station-pr.yml must build and invoke the pinned astrid-station-tool binary")
     if (
@@ -101,6 +107,59 @@ def main() -> int:
         or "--event-authorization curator-review" not in pr
     ):
         fail("validate-station-pr.yml must invoke validate --base PATH --candidate PATH with curator-review authorization")
+    dco = (root / ".github" / "workflows" / "dco.yml").read_text(encoding="utf-8")
+    for workflow_name, workflow_text in (
+        ("validate-station-pr.yml", pr),
+        ("dco.yml", dco),
+    ):
+        for required in (
+            "pull_request_target:",
+            "contents: read",
+            "persist-credentials: false",
+            "ref: ${{ github.event.pull_request.base.sha }}",
+            "+refs/pull/${PR_NUMBER}/head:refs/station-pr/head",
+        ):
+            if required not in workflow_text:
+                fail(f"{workflow_name} lacks base-owned PR guard: {required}")
+        if "ref: ${{ github.event.pull_request.head.sha }}" in workflow_text:
+            fail(f"{workflow_name} must never check out candidate code")
+    for protected in (
+        "'.github/workflows/**'",
+        "'scripts/check_dco.py'",
+        "'scripts/lint_repository_template.py'",
+        "'scripts/station_repository_validate.py'",
+    ):
+        if protected not in pr:
+            fail(f"validate-station-pr.yml does not protect {protected}")
+    for required_presence in (
+        'test -f "${head_dir}/config/station.toml"',
+        'test -f "${head_dir}/config/trust-root.json"',
+    ):
+        if required_presence not in pr:
+            fail(f"validate-station-pr.yml does not require activation: {required_presence}")
+    for required_presence in (
+        "test -f config/station.toml",
+        "test -f config/trust-root.json",
+    ):
+        if required_presence not in pages:
+            fail(f"publish-pages.yml does not require activation: {required_presence}")
+    if 'python3 "${GITHUB_WORKSPACE}/scripts/station_repository_validate.py"' not in pr:
+        fail("validate-station-pr.yml must execute the validator from immutable base")
+    if "python3 scripts/check_dco.py" not in dco:
+        fail("dco.yml must execute the base-owned DCO policy")
+    if "pull_request:" in dco.replace("pull_request_target:", ""):
+        fail("dco.yml must not execute candidate policy through pull_request")
+    for workflow_name, workflow_text, expected_count in (
+        ("publish-pages.yml", pages, 2),
+        ("validate-station-pr.yml", pr, 1),
+    ):
+        toolchain_action = (
+            "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8"
+        )
+        if workflow_text.count(toolchain_action) != expected_count:
+            fail(f"{workflow_name} must install Rust before every station-tool build")
+        if workflow_text.count("toolchain: 1.88.0") != expected_count:
+            fail(f"{workflow_name} must pin the truthful Rust 1.88.0 toolchain")
     for workflow_name, workflow_text in (
         ("publish-pages.yml", pages),
         ("validate-station-pr.yml", pr),

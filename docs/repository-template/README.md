@@ -22,6 +22,15 @@ base64-encoded DER role-key secrets (`TUF_TARGETS_SIGNING_KEYS_B64`,
 `TUF_SNAPSHOT_SIGNING_KEYS_B64`, and `TUF_TIMESTAMP_SIGNING_KEYS_B64`) in an
 approved Environment, or an equivalent external HSM integration.
 
+The immutable workflow values are base-owned review policy. PRs may not change
+workflow files or repository validation/DCO scripts; make deliberate policy
+changes through the separately protected maintainer path, then pin the reviewed
+base before accepting ordinary content PRs. PR validation uses
+`pull_request_target`, checks out the exact base SHA, and treats explicit
+base/head archives as data. It executes only base-owned Python validators and
+the reviewed, commit-pinned Station tool. The station-tool build uses exact
+Rust 1.88.0, matching this workspace's declared minimum and locked graph.
+
 Configure the following repository controls before the first publication (the
 placeholder CODEOWNERS and pull-request checklist are included):
 
@@ -36,7 +45,8 @@ placeholder CODEOWNERS and pull-request checklist are included):
    signing fails closed.
 3. Complete the offline root ceremony and commit only its public signed
    `config/trust-root.json`.  Record the ceremony transcript and key-holder
-   fingerprints outside this repository.
+   fingerprints outside this repository. `trust.root_threshold` is a checked
+   projection of the signed root role threshold; the TUF root is authoritative.
 4. Review `OPERATIONS.md` and verify the pinned tool's `validate`, `generate`,
    `acquire-previous`, and `sign-pages` invocations before enabling the Pages workflow.  The
    generator intentionally emits unsigned `_tuf-input/` files; only

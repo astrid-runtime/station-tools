@@ -7,7 +7,8 @@ missing fields fail validation. Its Station ID, canonical Pages `/v1` base,
 tool repository, immutable 40-hex tool commit, and tagged trust-root
 fingerprint must exactly equal the values passed by both workflows. The
 fingerprint is SHA-256 over the exact committed `trust-root.json` bytes, not a
-re-serialized JSON value.
+re-serialized JSON value. The signed TUF root is authoritative: the configured
+`root_threshold` must exactly equal `signed.roles.root.threshold` in that root.
 Never add a root private key, timestamp key, snapshot key, targets key, signing
 seed, or secret to this directory.  The `.gitignore` below is defense in depth;
 the PR validator also scans file names and contents and fails closed.

@@ -5,6 +5,9 @@ Stations.  It has no dependency on `astrid-kernel`, the Astrid daemon, or runtim
 The kernel receives only a verified, private local `.capsule` handoff from a Station-aware operator;
 Station coordinates and URLs are never passed as an installer source.
 
+The workspace's truthful minimum supported Rust version is 1.88, matching the
+locked dependency graph and every repository/template build workflow.
+
 The workspace owns the Station protocol and canonical wire format, TUF trust and rollback checks,
 anonymous static client, publication/event preparation, repository validator/generator/signer, and
 conformance vectors.  Public identity is deliberately Station-specific:
@@ -36,6 +39,7 @@ remain separate checks.
 cargo test --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 python3 -m unittest -v tests/test_check_dco.py
+python3 -m unittest -v tests/test_workflow_security.py
 python3 -m unittest -v tests/conformance/test_runner.py
 python3 -m unittest -v tests/conformance/test_derivation_vectors.py
 python3 -m unittest -v docs/repository-template/tests/test_template.py

@@ -2,9 +2,13 @@ name: Station tools CI
 
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
 
+# Candidate code runs only in this read-only, credential-unpersisted test job. The separate
+# pull_request_target policy workflow is base-owned and prevents a PR from
+# changing the required workflow or policy scripts used by branch protection.
 permissions:
   contents: read
 
@@ -12,12 +16,14 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      - name: Checkout candidate or pushed main without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: 1.85.0
+          toolchain: 1.88.0
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -28,6 +34,7 @@ jobs:
       - name: Python conformance tests
         run: |
           python3 -m unittest -v tests/test_check_dco.py
+          python3 -m unittest -v tests/test_workflow_security.py
           python3 -m unittest -v tests/conformance/test_runner.py
           python3 -m unittest -v tests/conformance/test_derivation_vectors.py
           python3 -m unittest -v docs/repository-template/tests/test_template.py

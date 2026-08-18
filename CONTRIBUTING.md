@@ -31,6 +31,12 @@ python3 -m unittest -v tests/test_check_dco.py
 python3 -m unittest -v docs/repository-template/tests/test_template.py
 ```
 
+Candidate tests run in a read-only `pull_request` job with checkout credentials
+not persisted. A separate base-owned `pull_request_target` policy check
+never executes candidate files and rejects PR changes to required workflows or
+policy scripts, preventing a candidate from spoofing the required CI context.
+Deliberate policy changes use the separately protected maintainer path.
+
 Security-sensitive changes should include a regression test and explain the invariant being
 preserved.  Do not commit private TUF keys, credentials, unsigned release artifacts, or local cache
 directories.

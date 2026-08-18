@@ -12,6 +12,20 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def signed_root(threshold: int) -> bytes:
+    return json.dumps(
+        {
+            "signed": {
+                "_type": "root",
+                "roles": {"root": {"threshold": threshold}},
+            },
+            "signatures": [{"keyid": "fixture", "sig": "00"}],
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+
+
 class RepositoryTemplateTests(unittest.TestCase):
     def validate_tree(
         self, files: dict[str, bytes | str], extra_args: list[str] | None = None
@@ -132,7 +146,7 @@ class RepositoryTemplateTests(unittest.TestCase):
         )
 
     def test_activated_config_matches_every_workflow_expectation(self) -> None:
-        root_bytes = b'{"signed":{"_type":"root"},"signatures":[]}'
+        root_bytes = signed_root(2)
         fingerprint = hashlib.sha256(root_bytes).hexdigest()
         tool_sha = "a" * 40
         pages = "https://station.example/repository/v1"
@@ -191,7 +205,7 @@ commit = "{tool_sha}"
                 )
 
     def test_activated_config_rejects_unknown_keys_and_root_fingerprint_drift(self) -> None:
-        root_bytes = b"{}"
+        root_bytes = signed_root(1)
         fingerprint = hashlib.sha256(root_bytes).hexdigest()
         base = f'''schema = "station-config-v1"
 station_id = "community"
@@ -216,7 +230,7 @@ commit = "{'a' * 40}"
         drift = self.validate_tree(
             {
                 "config/station.toml": base,
-                "config/trust-root.json": b'{"different":true}',
+                "config/trust-root.json": root_bytes + b"\n",
             }
         )
         self.assertTrue(
@@ -225,6 +239,167 @@ commit = "{'a' * 40}"
             ),
             drift,
         )
+
+    def test_activated_config_binds_authoritative_signed_root_threshold(self) -> None:
+        root_bytes = signed_root(2)
+        fingerprint = hashlib.sha256(root_bytes).hexdigest()
+        config = f'''schema = "station-config-v1"
+station_id = "community"
+pages_base_url = "https://station.example/v1"
+release_base_url = "https://station.example/releases"
+[trust]
+root_fingerprint = "sha256:{fingerprint}"
+root_threshold = 1
+[tool]
+repository = "https://github.com/example/tool.git"
+commit = "{'a' * 40}"
+'''
+        mismatch = self.validate_tree(
+            {
+                "config/station.toml": config,
+                "config/trust-root.json": root_bytes,
+            }
+        )
+        self.assertTrue(
+            any(
+                error["code"] == "root_threshold_mismatch"
+                for error in mismatch["errors"]
+            ),
+            mismatch,
+        )
+
+        missing = self.validate_tree({"config/station.toml": config})
+        self.assertTrue(
+            any(error["code"] == "trust_root_missing" for error in missing["errors"]),
+            missing,
+        )
+
+        malformed_bytes = b"{"
+        malformed_config = config.replace(
+            f"sha256:{fingerprint}",
+            f"sha256:{hashlib.sha256(malformed_bytes).hexdigest()}",
+        )
+        malformed = self.validate_tree(
+            {
+                "config/station.toml": malformed_config,
+                "config/trust-root.json": malformed_bytes,
+            }
+        )
+        self.assertTrue(
+            any(error["code"] == "trust_root_invalid" for error in malformed["errors"]),
+            malformed,
+        )
+
+    def test_workflow_expectations_require_activated_config_and_public_root(self) -> None:
+        expected = ["--expected-station-id", "community"]
+        missing_config = self.validate_tree({"README.md": "# Station\n"}, expected)
+        self.assertTrue(
+            any(error["code"] == "config_missing" for error in missing_config["errors"]),
+            missing_config,
+        )
+
+        root_bytes = signed_root(1)
+        fingerprint = hashlib.sha256(root_bytes).hexdigest()
+        config = f'''schema = "station-config-v1"
+station_id = "community"
+pages_base_url = "https://station.example/v1"
+release_base_url = "https://station.example/releases"
+[trust]
+root_fingerprint = "sha256:{fingerprint}"
+root_threshold = 1
+[tool]
+repository = "https://github.com/example/tool.git"
+commit = "{'a' * 40}"
+'''
+        deleted_root = self.validate_tree({"config/station.toml": config}, expected)
+        self.assertTrue(
+            any(error["code"] == "trust_root_missing" for error in deleted_root["errors"]),
+            deleted_root,
+        )
+
+    def test_pr_workflows_execute_only_base_owned_policy_and_pinned_tool(self) -> None:
+        validation = (
+            ROOT / ".github" / "workflows" / "validate-station-pr.yml"
+        ).read_text(encoding="utf-8")
+        dco = (ROOT / ".github" / "workflows" / "dco.yml").read_text(
+            encoding="utf-8"
+        )
+        for workflow in (validation, dco):
+            self.assertIn("pull_request_target:", workflow)
+            self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+            self.assertIn("persist-credentials: false", workflow)
+            self.assertIn(
+                "+refs/pull/${PR_NUMBER}/head:refs/station-pr/head", workflow
+            )
+            self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
+        self.assertIn(
+            'python3 "${GITHUB_WORKSPACE}/scripts/station_repository_validate.py"',
+            validation,
+        )
+        self.assertIn("toolchain: 1.88.0", validation)
+        self.assertIn("python3 scripts/check_dco.py", dco)
+
+    def test_template_dco_policy_accepts_human_accountability_and_rejects_omission(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", *args], cwd=repository, text=True
+                ).strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Human Author")
+            git("config", "user.email", "human@example.com")
+            marker = repository / "marker"
+            marker.write_text("valid", encoding="utf-8")
+            git("add", "marker")
+            git(
+                "commit",
+                "-q",
+                "-m",
+                "valid\n\nSigned-off-by: Human Author <human@example.com>\nAI-Disclosure: none",
+            )
+            valid = git("rev-parse", "HEAD")
+            policy = ROOT / "scripts" / "check_dco.py"
+            accepted = subprocess.run(
+                [
+                    sys.executable,
+                    str(policy),
+                    "--base",
+                    "0" * 40,
+                    "--head",
+                    valid,
+                ],
+                cwd=repository,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+            marker.write_text("invalid", encoding="utf-8")
+            git("add", "marker")
+            git("commit", "-q", "-m", "missing required trailers")
+            invalid = git("rev-parse", "HEAD")
+            rejected = subprocess.run(
+                [
+                    sys.executable,
+                    str(policy),
+                    "--base",
+                    valid,
+                    "--head",
+                    invalid,
+                ],
+                cwd=repository,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("missing Signed-off-by", rejected.stderr)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ release_base_url = "https://github.com/REPLACE_OWNER/REPLACE_REPOSITORY/releases
 [trust]
 # This is the public SHA-256 fingerprint of config/trust-root.json.
 root_fingerprint = "sha256:REPLACE_WITH_64_LOWERCASE_HEX"
+# Checked projection of signed.roles.root.threshold; the signed root wins.
 root_threshold = 2
 
 [tool]

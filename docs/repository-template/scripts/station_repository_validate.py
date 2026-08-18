@@ -554,15 +554,75 @@ def _config(
         failures.append(ValidationFailure("config_value", "config/station.toml.trust.root_threshold", "root threshold must be a positive integer"))
     root_path = root / "config" / "trust-root.json"
     if not root_path.is_file():
-        failures.append(ValidationFailure("trust_root_missing", "config/trust-root.json", "activated configuration requires the public signed trust root"))
-    elif isinstance(fingerprint, str) and ROOT_FINGERPRINT_RE.fullmatch(fingerprint):
+        failures.append(
+            ValidationFailure(
+                "trust_root_missing",
+                "config/trust-root.json",
+                "activated configuration requires the public signed trust root",
+            )
+        )
+    else:
         try:
-            actual = f"sha256:{hashlib.sha256(root_path.read_bytes()).hexdigest()}"
+            root_bytes = root_path.read_bytes()
         except OSError as exc:
             failures.append(ValidationFailure("read_failed", "config/trust-root.json", str(exc)))
         else:
-            if actual != fingerprint:
-                failures.append(ValidationFailure("root_fingerprint_mismatch", "config/trust-root.json", f"exact root bytes hash to {actual}, expected {fingerprint}"))
+            actual = f"sha256:{hashlib.sha256(root_bytes).hexdigest()}"
+            if (
+                isinstance(fingerprint, str)
+                and ROOT_FINGERPRINT_RE.fullmatch(fingerprint)
+                and actual != fingerprint
+            ):
+                failures.append(
+                    ValidationFailure(
+                        "root_fingerprint_mismatch",
+                        "config/trust-root.json",
+                        f"exact root bytes hash to {actual}, expected {fingerprint}",
+                    )
+                )
+            try:
+                root_value = json.loads(root_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                failures.append(
+                    ValidationFailure(
+                        "trust_root_invalid",
+                        "config/trust-root.json",
+                        f"public signed TUF root is not valid UTF-8 JSON: {exc}",
+                    )
+                )
+            else:
+                signed = root_value.get("signed") if isinstance(root_value, dict) else None
+                roles = signed.get("roles") if isinstance(signed, dict) else None
+                root_role = roles.get("root") if isinstance(roles, dict) else None
+                signed_threshold = (
+                    root_role.get("threshold") if isinstance(root_role, dict) else None
+                )
+                if (
+                    not isinstance(signed, dict)
+                    or signed.get("_type") != "root"
+                    or not isinstance(signed_threshold, int)
+                    or isinstance(signed_threshold, bool)
+                    or signed_threshold < 1
+                ):
+                    failures.append(
+                        ValidationFailure(
+                            "trust_root_invalid",
+                            "config/trust-root.json",
+                            "signed TUF root must contain a positive root role threshold",
+                        )
+                    )
+                elif (
+                    isinstance(threshold, int)
+                    and not isinstance(threshold, bool)
+                    and threshold != signed_threshold
+                ):
+                    failures.append(
+                        ValidationFailure(
+                            "root_threshold_mismatch",
+                            "config/station.toml.trust.root_threshold",
+                            f"configuration threshold {threshold} does not match signed root threshold {signed_threshold}",
+                        )
+                    )
     observed = {
         "station_id": station_id,
         "pages_base_url": config.get("pages_base_url"),

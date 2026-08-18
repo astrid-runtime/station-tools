@@ -1,0 +1,48 @@
+name: Immutable PR policy
+
+on:
+  pull_request_target:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  protected-paths:
+    name: Protect required CI and policy code
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout immutable base policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+      - name: Inspect the explicit candidate only as inert Git data
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          printf '%s\n%s\n' "${BASE_SHA}" "${HEAD_SHA}" | grep -Eq '^[0-9a-f]{40}$'
+          printf '%s' "${PR_NUMBER}" | grep -Eq '^[1-9][0-9]*$'
+          test "$(git rev-parse HEAD)" = "${BASE_SHA}"
+          git fetch --no-tags --filter=blob:none origin \
+            "+refs/pull/${PR_NUMBER}/head:refs/station-pr/head"
+          test "$(git rev-parse refs/station-pr/head)" = "${HEAD_SHA}"
+          git archive --format=tar --output="${RUNNER_TEMP}/station-base.tar" "${BASE_SHA}"
+          git archive --format=tar --output="${RUNNER_TEMP}/station-head.tar" "${HEAD_SHA}"
+          test -s "${RUNNER_TEMP}/station-base.tar"
+          test -s "${RUNNER_TEMP}/station-head.tar"
+          protected_changes="$(git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" -- \
+            '.github/workflows/**' \
+            '.github/CODEOWNERS' \
+            'CONTRIBUTING.md' \
+            'scripts/check_dco.py' \
+            'tests/test_workflow_security.py')"
+          if [ -n "${protected_changes}" ]; then
+            printf 'PRs may not modify base-owned required-check policy:\n%s\n' \
+              "${protected_changes}" >&2
+            exit 1
+          fi

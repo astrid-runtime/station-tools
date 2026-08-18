@@ -10,6 +10,8 @@
 - [ ] No root/private/signing key, raw DER/key container, arbitrary binary, or
       unapproved source path is present in the diff.
 - [ ] The pinned Station tool commit and TUF verifier were used.
+- [ ] Every commit has a human `Signed-off-by` and exactly one meaningful
+      `AI-Disclosure` trailer as documented in `CONTRIBUTING.md`.
 - [ ] If the public trust root changed, the offline ceremony receipt and
       threshold review are attached; no unsigned `_tuf-input/` tree is being
       published.

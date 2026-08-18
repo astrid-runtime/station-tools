@@ -19,9 +19,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Replace these values before enabling the workflow.  The tool repository
-  # and commit are deliberately repeated in the generated and signing jobs so
-  # each job independently verifies the same immutable implementation.
+  # Replace these immutable values before enabling the workflow. The tool
+  # repository and commit are reviewed alongside the protected workflow.
   STATION_TOOL_REPOSITORY: https://github.com/REPLACE_OWNER/REPLACE_STATION_TOOL.git
   STATION_TOOL_SHA: REPLACE_WITH_40_HEX_STATION_TOOL_COMMIT
   STATION_ID: REPLACE_STATION_ID
@@ -50,6 +49,8 @@ jobs:
           set -euo pipefail
           test "${GITHUB_REF_NAME}" = "main"
           test "${STATION_ID}" != "REPLACE_STATION_ID"
+          test -f config/station.toml
+          test -f config/trust-root.json
           python3 scripts/station_repository_validate.py \
             --root . \
             --expected-station-id "${STATION_ID}" \
@@ -58,6 +59,11 @@ jobs:
             --expected-tool-sha "${STATION_TOOL_SHA}" \
             --expected-root-fingerprint "${STATION_ROOT_FINGERPRINT}" \
             --json
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.88.0
 
       - name: Fetch and build the pinned station tool
         run: |
@@ -165,6 +171,11 @@ jobs:
         with:
           name: station-pages-input
           path: ${{ runner.temp }}/station-generated
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.88.0
 
       - name: Fetch and build the pinned station tool
         run: |
