@@ -1,0 +1,36 @@
+[package]
+name = "astrid-station"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone Station source, verification, publication, and repository CLI"
+
+[[bin]]
+name = "astrid-station"
+path = "src/main.rs"
+
+[dependencies]
+astrid-station-client = { workspace = true }
+astrid-station-protocol = { workspace = true }
+astrid-station-publish = { workspace = true }
+astrid-station-tool = { workspace = true }
+astrid-station-tuf = { workspace = true }
+base64 = "0.22"
+blake3 = { workspace = true }
+clap = { workspace = true }
+fs2 = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+semver = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "time"] }
+toml = { workspace = true }
+tough = { workspace = true, features = ["http"] }
+url = { workspace = true }

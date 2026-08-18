@@ -1,0 +1,16 @@
+# Generated Pages output and local tool worktrees are never source inputs.
+dist/
+.station-tool/
+
+# Defense in depth for accidental key material; the validator is authoritative.
+*.key
+*.der
+*.pem
+*.p12
+*.pfx
+*.jwk
+*private*
+*secret*
+root-keys/
+.secrets/
+__pycache__/

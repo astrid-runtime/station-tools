@@ -1,0 +1,17 @@
+# Initial ownership is intentionally explicit so branch protection can require
+# review from a real maintainer on every path. Add future maintainers here only
+# after their responsibilities and protected-review role are agreed.
+* @joshuajbouw
+
+# Trust, wire, signing, and publication boundaries.
+/crates/station-protocol/ @joshuajbouw
+/crates/station-tuf/ @joshuajbouw
+/crates/station-publish/ @joshuajbouw
+/crates/station-tool/ @joshuajbouw
+/SECURITY.md @joshuajbouw
+
+# Repository-owned governance and deployment automation.
+/.github/ @joshuajbouw
+/scripts/check_dco.py @joshuajbouw
+/CONTRIBUTING.md @joshuajbouw
+/docs/repository-template/.github/ @joshuajbouw

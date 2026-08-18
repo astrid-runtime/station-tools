@@ -1,0 +1,41 @@
+[package]
+name = "astrid-station-tool"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Host-only Station repository validator and deterministic Pages generator"
+publish = false
+
+[lib]
+name = "astrid_station_tool"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astrid-station-tool"
+path = "src/main.rs"
+
+[dependencies]
+astrid-station-protocol = { workspace = true }
+astrid-station-tuf = { workspace = true }
+blake3 = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+jiff = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "rt", "rt-multi-thread", "time"] }
+tough = { workspace = true, features = ["http"] }
+url = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+
+[lints]
+workspace = true

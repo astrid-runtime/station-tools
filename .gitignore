@@ -1,0 +1,9 @@
+/target/
+**/.DS_Store
+__pycache__/
+*.capsule
+*.key
+*.pem
+*.der
+_tuf-input/
+_tuf-signed/

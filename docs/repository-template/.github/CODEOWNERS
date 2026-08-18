@@ -1,0 +1,9 @@
+# Replace these placeholders with the actual human/team handles before
+# enabling branch protection.  CODEOWNERS is review routing, not authority to
+# bypass the signed event/TUF checks.
+* @REPLACE_STATION_MAINTAINERS
+/records/ @REPLACE_STATION_RELEASE_REVIEWERS
+/events/ @REPLACE_STATION_SECURITY_REVIEWERS
+/namespaces/ @REPLACE_STATION_NAMESPACE_REVIEWERS
+/config/ @REPLACE_STATION_TRUST_REVIEWERS
+/.github/workflows/ @REPLACE_STATION_OPERATIONS_REVIEWERS

@@ -1,0 +1,37 @@
+name: DCO and AI disclosure
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout commit graph
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check human sign-off and AI disclosure
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            base="${PR_BASE}"
+            head="${PR_HEAD}"
+          else
+            base="${PUSH_BEFORE}"
+            head="${PUSH_HEAD}"
+          fi
+          printf '%s\n%s\n' "${base}" "${head}" | grep -Eq '^[0-9a-f]{40}$'
+          python3 scripts/check_dco.py --base "${base}" --head "${head}"

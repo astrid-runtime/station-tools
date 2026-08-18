@@ -1,0 +1,33 @@
+name: Station tools CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.85.0
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Rust workspace tests
+        run: cargo test --workspace --all-targets --locked
+      - name: Strict Rust lints
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Python conformance tests
+        run: |
+          python3 -m unittest -v tests/test_check_dco.py
+          python3 -m unittest -v tests/conformance/test_runner.py
+          python3 -m unittest -v tests/conformance/test_derivation_vectors.py
+          python3 -m unittest -v docs/repository-template/tests/test_template.py
