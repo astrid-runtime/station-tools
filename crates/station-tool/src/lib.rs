@@ -173,18 +173,23 @@ pub struct ValidationConfig {
     pub authorization_verifier: Option<Arc<dyn EventAuthorizationVerifier + Send + Sync>>,
 }
 
-/// Explicit review-evidence verifier suitable for curator-reviewed PRs.
+/// Explicit review-evidence checker suitable for curator-reviewed PRs.
 ///
 /// This policy binds each authorization's digest to the UTF-8 bytes of its
 /// evidence reference and recursively checks all three authorizations on a
-/// namespace transfer.  It is deliberately not a publisher signature scheme:
-/// protected curator review plus the later TUF role signatures remain the
-/// deployment authority.
+/// namespace transfer. It is deliberately not a publisher signature scheme:
+/// a review receipt is useful evidence for a human or CI gate, but it cannot
+/// grant authoritative event or namespace-transition acceptance.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CuratorReviewVerifier;
 
-impl EventAuthorizationVerifier for CuratorReviewVerifier {
-    fn verify(&self, envelope: &EventEnvelope) -> StationResult<()> {
+impl CuratorReviewVerifier {
+    /// Checks the non-authoritative curator review receipt.
+    ///
+    /// This method only proves that each recorded receipt digest matches its
+    /// evidence reference. It does not establish publisher or Station
+    /// authority and must not be used as the acceptance verifier.
+    pub fn verify_review_receipt(&self, envelope: &EventEnvelope) -> StationResult<()> {
         verify_curator_authorization(envelope.authorization())?;
         if let EventBody::NamespaceTransfer(transfer) = envelope.body() {
             verify_curator_authorization(transfer.outgoing_authorization())?;
@@ -192,6 +197,14 @@ impl EventAuthorizationVerifier for CuratorReviewVerifier {
             verify_curator_authorization(transfer.station_review_authorization())?;
         }
         Ok(())
+    }
+}
+
+impl EventAuthorizationVerifier for CuratorReviewVerifier {
+    fn verify(&self, _envelope: &EventEnvelope) -> StationResult<()> {
+        Err(StationError::InvalidEvent(
+            "curator review evidence is not an authoritative signature or proof",
+        ))
     }
 }
 
@@ -3882,7 +3895,7 @@ mod tests {
     }
 
     #[test]
-    fn curator_review_policy_binds_evidence_digest_and_is_not_publisher_signing() {
+    fn curator_review_receipt_never_authorizes_an_event() {
         let actor = ActorId::new("publisher").unwrap();
         let authorization = EventAuthorization::new(
             actor.clone(),
@@ -3905,7 +3918,11 @@ mod tests {
             )),
         )
         .unwrap();
-        CuratorReviewVerifier.verify(&envelope).unwrap();
+        CuratorReviewVerifier
+            .verify_review_receipt(&envelope)
+            .unwrap();
+        let error = CuratorReviewVerifier.verify(&envelope).unwrap_err();
+        assert!(error.to_string().contains("not an authoritative"));
         let mut tampered = serde_json::to_value(&envelope).unwrap();
         tampered["authorization"]["signature_digest"] = Value::String(
             "blake3:0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
@@ -3914,7 +3931,7 @@ mod tests {
     }
 
     #[test]
-    fn namespace_transfer_replays_claim_owner_and_nested_review_evidence() {
+    fn namespace_transfer_without_verifier_remains_untrusted() {
         let base = TempDir::new().unwrap();
         let candidate = TempDir::new().unwrap();
         let namespace = Namespace::new("demo").unwrap();
@@ -3982,12 +3999,61 @@ mod tests {
             &event_path(&envelope),
             serde_json::to_value(&envelope).unwrap(),
         );
-        let policy = ValidationConfig::default()
-            .with_station_id("community")
-            .with_curator_review_verifier();
-        let report = validate_trees(base.path(), candidate.path(), &policy).unwrap();
-        assert_eq!(report.outcome, ValidationOutcome::Accepted);
-        assert!(report.diagnostics.is_empty());
+        let report = validate_trees(
+            base.path(),
+            candidate.path(),
+            &ValidationConfig::default().with_station_id("community"),
+        )
+        .unwrap();
+        assert_eq!(report.outcome, ValidationOutcome::Rejected);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "AUTH_VERIFIER_REQUIRED")
+        );
+
+        let verified = validate_trees(base.path(), candidate.path(), &config()).unwrap();
+        assert_eq!(verified.outcome, ValidationOutcome::Accepted);
+        assert!(verified.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn prepared_event_with_review_digest_is_not_generation_authority() {
+        let repository = TempDir::new().unwrap();
+        write_json(
+            repository.path(),
+            "records/demo/hello/1.0.0.json",
+            release(
+                "1.0.0",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        let prepared = envelope(
+            1,
+            StationEvent::yank(
+                ActorId::new("publisher").unwrap(),
+                publication_key("1.0.0"),
+                Some("prepared offline proposal".to_owned()),
+            ),
+            None,
+        );
+        write_json(
+            repository.path(),
+            &event_path(&prepared),
+            serde_json::to_value(&prepared).unwrap(),
+        );
+
+        let output = repository.path().join("generated");
+        let error = generate_pages(
+            repository.path(),
+            &output,
+            &ValidationConfig::default().with_station_id("community"),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("AUTH_VERIFIER_REQUIRED"));
+        assert!(!output.exists());
     }
 
     #[test]
