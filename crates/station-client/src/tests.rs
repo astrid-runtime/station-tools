@@ -1,7 +1,9 @@
 use super::*;
 use astrid_station_protocol::{
-    BuildProvenance, CapabilityClaims, DependencyClaims, DigestAlgorithm, EmbeddedPackageIdentity,
-    GitObjectId, MirrorUrl, PublisherIdentity, RuntimeRequirements, SourceProvenance, StationId,
+    ActorId, BuildProvenance, CapabilityClaims, DependencyClaims, DigestAlgorithm,
+    EmbeddedPackageIdentity, EventAuthorization, EventBody, EventEnvelope, GitObjectId, MirrorUrl,
+    PublisherIdentity, RuntimeRequirements, SchemaVersion, SourceProvenance, StationEvent,
+    StationId,
 };
 use astrid_station_tuf::{
     MemoryTransport, TrustConfig, root_fingerprint_from_bytes, sparse_object_path,
@@ -203,6 +205,42 @@ fn fixture(status: &str, record_station_id: &str) -> Fixture {
         );
     }
     target_bytes.insert(object_path.clone(), object_bytes);
+    if status != "active" {
+        let actor = ActorId::new("fixture:maintainer").unwrap();
+        let evidence = format!("fixture:event:{status}");
+        let authorization = EventAuthorization::new(
+            actor.clone(),
+            evidence.clone(),
+            Digest::blake3(evidence.as_bytes()),
+        )
+        .unwrap();
+        let event = match status {
+            "yanked" => StationEvent::yank(actor.clone(), record.key(), None),
+            "deprecated" => StationEvent::deprecate(actor.clone(), record.key(), None, None),
+            "revoked" => StationEvent::revoke(actor.clone(), record.key(), "fixture revoke".into()),
+            "tombstoned" => {
+                StationEvent::tombstone(actor.clone(), record.key(), "fixture tombstone".into())
+            }
+            other => panic!("unsupported fixture status {other}"),
+        };
+        let envelope = EventEnvelope::seal(
+            SchemaVersion::event_v1(),
+            identity.clone(),
+            1,
+            "2026-01-01T00:00:00Z",
+            actor,
+            authorization,
+            None,
+            EventBody::Publication(event),
+        )
+        .unwrap();
+        let path = format!(
+            "events/{:020}-{}.json",
+            envelope.sequence(),
+            hex::encode(envelope.event_digest().as_bytes())
+        );
+        target_bytes.insert(path, serde_json::to_vec(&envelope).unwrap());
+    }
     let mut target_meta = serde_json::Map::new();
     let mut object_url = None;
     for (path, bytes) in &target_bytes {
@@ -364,6 +402,41 @@ fn shard_parser_rejects_object_mismatch() {
     assert!(matches!(
         IdentityShard::parse(&bytes, 1024 * 1024),
         Err(Error::ObjectPathMismatch { .. })
+    ));
+}
+
+#[test]
+fn shard_lifecycle_without_event_proof_is_rejected() {
+    let fixture = fixture("active", "astrid");
+    let identity = format!(
+        "{}@{}",
+        fixture.record.coordinate(),
+        fixture.record.version()
+    );
+    let shard = shard_for_identity(&identity);
+    let bytes = canonical(&json!({
+        "schema": IDENTITY_SHARD_SCHEMA,
+        "shard": format!("{shard:02x}"),
+        "entries": [{
+            "identity": identity,
+            "namespace": fixture.record.coordinate().namespace.as_str(),
+            "name": fixture.record.coordinate().name.as_str(),
+            "version": fixture.record.version().to_string(),
+            "release_digest": fixture.record.publication_digest().to_string(),
+            "object": format!("v1/{}", sparse_object_path_from_digest(fixture.record.publication_digest())),
+            "status": "yanked",
+            "authoritative": true,
+            "artifact_locations": fixture.record.artifact().locations()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        }]
+    }));
+    let parsed = IdentityShard::parse(&bytes, 1024 * 1024).unwrap();
+    let entry = parsed.entries().first().unwrap();
+    assert!(matches!(
+        verify_lifecycle_status(entry, &fixture.record.key(), &[]),
+        Err(Error::LifecycleMismatch { .. })
     ));
 }
 
