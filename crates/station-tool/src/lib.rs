@@ -1600,6 +1600,24 @@ pub fn generate_pages(
         );
     }
 
+    // Event envelopes are authoritative lifecycle inputs.  Preserve the
+    // sealed bytes from the repository and expose them at their documented
+    // canonical paths so clients can replay the authenticated chain from
+    // signed TUF targets.  A repository with no events emits no synthetic
+    // lifecycle objects.
+    for event in scanned.events.values() {
+        let target_path = canonical_event_path(&event.envelope);
+        let output_path = format!("v1/{target_path}");
+        write_staged(stage, &output_path, &event.file.bytes)?;
+        targets.insert(
+            target_path,
+            TargetDigest {
+                digest: format!("blake3:{}", digest_bytes(&event.file.bytes)),
+                size: event.file.bytes.len() as u64,
+            },
+        );
+    }
+
     let mut releases: Vec<_> = scanned.releases.values().collect();
     releases.sort_by(|a, b| a.coordinate.cmp(&b.coordinate));
     let mut identities = Vec::<SearchEntry>::new();
@@ -3479,6 +3497,93 @@ mod tests {
             assert_eq!(metadata["digest"], expected_digest, "{relative_path}");
             assert_eq!(metadata["size"].as_u64(), Some(bytes.len() as u64));
         }
+    }
+
+    #[test]
+    fn generate_pages_emits_event_envelopes_as_tuf_targets() {
+        let repository = TempDir::new().unwrap();
+        write_json(
+            repository.path(),
+            "records/demo/hello/1.0.0.json",
+            release(
+                "1.0.0",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        let first = envelope(
+            1,
+            StationEvent::yank(
+                ActorId::new("publisher").unwrap(),
+                publication_key("1.0.0"),
+                Some("withdrawn".to_owned()),
+            ),
+            None,
+        );
+        let second = envelope(
+            2,
+            StationEvent::unyank(ActorId::new("publisher").unwrap(), publication_key("1.0.0")),
+            Some(first.event_digest().clone()),
+        );
+        for event in [&first, &second] {
+            write_json(
+                repository.path(),
+                &event_path(event),
+                serde_json::to_value(event).unwrap(),
+            );
+        }
+
+        let output_parent = TempDir::new().unwrap();
+        let output = output_parent.path().join("pages");
+        generate_pages(repository.path(), &output, &config()).unwrap();
+        let tuf_input: Value =
+            serde_json::from_slice(&fs::read(output.join("_tuf-input/targets.json")).unwrap())
+                .unwrap();
+        let targets = tuf_input["targets"].as_object().unwrap();
+
+        for event in [&first, &second] {
+            let target_path = event_path(event);
+            let source_bytes = fs::read(repository.path().join(&target_path)).unwrap();
+            let emitted_bytes = fs::read(output.join("v1").join(&target_path)).unwrap();
+            assert_eq!(emitted_bytes, source_bytes, "{target_path}");
+            let metadata = targets.get(&target_path).expect("event target metadata");
+            assert_eq!(
+                metadata["digest"],
+                format!("blake3:{}", digest_bytes(&emitted_bytes)),
+                "{target_path}"
+            );
+            assert_eq!(
+                metadata["size"].as_u64(),
+                Some(emitted_bytes.len() as u64),
+                "{target_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_without_events_emits_no_synthetic_event_targets() {
+        let repository = TempDir::new().unwrap();
+        write_json(
+            repository.path(),
+            "records/demo/hello/1.0.0.json",
+            release(
+                "1.0.0",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        let output_parent = TempDir::new().unwrap();
+        let output = output_parent.path().join("pages");
+        generate_pages(repository.path(), &output, &config()).unwrap();
+        assert!(!output.join("v1/events").exists());
+        let tuf_input: Value =
+            serde_json::from_slice(&fs::read(output.join("_tuf-input/targets.json")).unwrap())
+                .unwrap();
+        assert!(
+            !tuf_input["targets"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|path| path.starts_with("events/"))
+        );
     }
 
     #[test]
