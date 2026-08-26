@@ -203,8 +203,7 @@ fn publication_record_for(
         "application/vnd.astrid.capsule",
         vec![
             MirrorUrl::new(format!(
-                "https://example.com/capsules/pkg{index}-{}.capsule",
-                version
+                "https://example.com/capsules/pkg{index}-{version}.capsule"
             ))
             .unwrap(),
         ],
