@@ -6,9 +6,9 @@
     "expires": "2035-01-01T00:00:00Z",
     "meta": {
       "targets.json": {
-        "length": 1936,
+        "length": 46481,
         "hashes": {
-          "sha256": "7db9583156b8a1ed2d9d4b403d72afdeadc2beaddffeb9800429e8dfd56028b3"
+          "sha256": "f7b6b2eb1d6fcd2b4f0b750642574c63a2c85a78ddfc08c106cf467ae967feb2"
         },
         "version": 1
       }
@@ -17,7 +17,7 @@
   "signatures": [
     {
       "keyid": "bfe1a83869e5bf574e3ff3acbb83f840de84a990d10059f3096f0bf4f2b90c10",
-      "sig": "4917e0db12d54d4973c8c64e00fe6eb6b65b5418d04e09544a1c7cf1f949b9d435bb44f233a1e6dd559b9e5e0d2796be3b07dc8cd3578e4d9a899bfd8f7c900d"
+      "sig": "be843d7c666272e547ffa5a7c0464e2f86b3d222856e9a6b06215dc4f72a8a9ccb80281c5531b48022f543e63c7b4229a943b9a63345681ef11de2ce338f8a0f"
     }
   ]
 }
