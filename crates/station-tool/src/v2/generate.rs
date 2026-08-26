@@ -262,18 +262,20 @@ fn validate_publication_admissions(
 ) -> Result<(), ToolError> {
     let mut admitted = BTreeMap::<PublicationKey, Digest>::new();
     for envelope in ledger.envelopes() {
-        if let EventBodyV2::AdmitPublication {
-            publication,
-            publication_digest,
-        } = envelope.body()
-            && admitted
-                .insert(publication.clone(), publication_digest.clone())
-                .is_some()
-        {
-            return Err(invalid(
-                publication.to_string(),
-                "publication has more than one authenticated admission event",
-            ));
+        match envelope.body() {
+            EventBodyV2::AdmitPublication {
+                publication,
+                publication_digest,
+            } => {
+                insert_publication_admission(&mut admitted, publication, publication_digest)?;
+            }
+            EventBodyV2::Publication(event) if !admitted.contains_key(event.publication()) => {
+                return Err(invalid(
+                    event.publication().to_string(),
+                    "publication event precedes its authenticated admission event",
+                ));
+            }
+            _ => {}
         }
     }
     for publication in publications {
@@ -295,6 +297,23 @@ fn validate_publication_admissions(
         return Err(invalid(
             publication.to_string(),
             "authenticated admission has no immutable publication record",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_publication_admission(
+    admitted: &mut BTreeMap<PublicationKey, Digest>,
+    publication: &PublicationKey,
+    publication_digest: &Digest,
+) -> Result<(), ToolError> {
+    if admitted
+        .insert(publication.clone(), publication_digest.clone())
+        .is_some()
+    {
+        return Err(invalid(
+            publication.to_string(),
+            "publication has more than one authenticated admission event",
         ));
     }
     Ok(())

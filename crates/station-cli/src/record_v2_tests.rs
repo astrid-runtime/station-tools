@@ -393,6 +393,187 @@ fn admitted_fixture(missing_record: bool, mismatched_admit_digest: bool) -> Admi
     }
 }
 
+fn write_generated_input(path: &Path, value: &impl Serialize) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+fn insert_signed_tree(transport: &MemoryTransport, base: &Url, root: &Path, directory: &Path) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            insert_signed_tree(transport, base, root, &path);
+        } else {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            transport
+                .insert_path(base, &relative, std::fs::read(&path).unwrap())
+                .unwrap();
+        }
+    }
+}
+
+async fn generated_signed_admitted_fixture() -> AdmittedFixture {
+    let temp = scratch();
+    let input = temp.path().join("input");
+    let generated = temp.path().join("generated");
+    let signed_pages = temp.path().join("signed");
+    std::fs::create_dir(&input).unwrap();
+
+    let tuf_key = SigningKey::from_bytes(&[17; 32]);
+    let owner = SigningKey::from_bytes(&[21; 32]);
+    let reviewer = SigningKey::from_bytes(&[22; 32]);
+    let root = root_bytes(&tuf_key);
+    let identity = StationIdentity::new(
+        StationId::new("astrid").unwrap(),
+        astrid_station_tuf::root_fingerprint_from_bytes(&root).unwrap(),
+    );
+    let (record, artifact_bytes) = prepared_record(&owner);
+    let (claim, claim_receipt, policy) = signed_namespace_claim(&identity, &owner, &reviewer);
+    let (admit, admit_receipt) = signed_admission(
+        &identity,
+        &owner,
+        &reviewer,
+        &policy,
+        &claim,
+        &record,
+        record.publication_digest().clone(),
+    );
+
+    for envelope in [&claim, &admit] {
+        write_generated_input(
+            &input.join(format!(
+                "{}{:020}-{}.json",
+                v2::EVENT_TARGET_PREFIX,
+                envelope.sequence(),
+                envelope.event_digest().hex()
+            )),
+            envelope,
+        );
+    }
+    write_generated_input(
+        &input.join(format!(
+            "{}{}.json",
+            v2::CURATOR_POLICY_TARGET_PREFIX,
+            policy.digest().hex()
+        )),
+        &policy,
+    );
+    for (receipt, body) in [
+        (&claim_receipt, claim.body()),
+        (&admit_receipt, admit.body()),
+    ] {
+        write_generated_input(
+            &input.join(format!(
+                "{}{}.json",
+                v2::REVIEW_RECEIPT_TARGET_PREFIX,
+                receipt.digest_for(body).unwrap().hex()
+            )),
+            receipt,
+        );
+    }
+    write_generated_input(
+        &input.join(format!(
+            "records/{}/{}/{}.json",
+            record.coordinate().namespace,
+            record.coordinate().name,
+            record.version()
+        )),
+        &record,
+    );
+    let artifact_digest = record.artifact().transport.blake3.digest.hex();
+    let artifact_path = input.join(format!(
+        "artifacts/blake3/{}/{}.capsule",
+        &artifact_digest[..2],
+        artifact_digest
+    ));
+    std::fs::create_dir_all(artifact_path.parent().unwrap()).unwrap();
+    std::fs::write(&artifact_path, &artifact_bytes).unwrap();
+
+    let validation = astrid_station_tool::v2::V2ValidationConfig::new(identity.clone())
+        .with_verifier(astrid_station_client::v2::Ed25519EventVerifier);
+    let generated_report =
+        astrid_station_tool::v2::generate_v2_pages(&input, &generated, &validation).unwrap();
+    assert_eq!(generated_report.target_count, 262);
+
+    let root_path = temp.path().join("root.json");
+    std::fs::write(&root_path, &root).unwrap();
+    let key_path = temp.path().join("role-key.der");
+    let key_der = [
+        vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ],
+        tuf_key.to_bytes().to_vec(),
+    ]
+    .concat();
+    std::fs::write(&key_path, key_der).unwrap();
+    let signing = astrid_station_tool::SignConfig {
+        station_id: "astrid".to_owned(),
+        root_path,
+        targets_keys: vec![key_path.clone()],
+        snapshot_keys: vec![key_path.clone()],
+        timestamp_keys: vec![key_path],
+        targets_version: 1,
+        snapshot_version: 1,
+        timestamp_version: 1,
+        targets_expires: EXPIRES.to_owned(),
+        snapshot_expires: EXPIRES.to_owned(),
+        timestamp_expires: EXPIRES.to_owned(),
+        previous: None,
+        bootstrap_not_deployed: true,
+        event_authorization: None,
+    };
+    let signed_report = astrid_station_tool::sign_pages_async(&generated, &signed_pages, &signing)
+        .await
+        .unwrap();
+    assert!(signed_report.deployment_ready);
+
+    let base = Url::parse(BASE).unwrap();
+    let transport = MemoryTransport::new();
+    insert_signed_tree(
+        &transport,
+        &base,
+        &signed_pages.join("v1"),
+        &signed_pages.join("v1"),
+    );
+    let artifact_location = Url::parse(record.artifact().locations[0].as_str()).unwrap();
+    transport.insert(&artifact_location, artifact_bytes.clone());
+
+    AdmittedFixture {
+        repo: RepoFixture {
+            root_bytes: root,
+            transport,
+            record: record.clone(),
+        },
+        artifact_bytes,
+        coordinate: record.coordinate().clone(),
+    }
+}
+
+#[tokio::test]
+async fn generated_signed_repository_replays_and_resolves_in_production_client() {
+    let fixture = generated_signed_admitted_fixture().await;
+    let home = scratch();
+    let client = StationClient::new(fixture_client_config(&fixture.repo, home.path()));
+    let resolved = client
+        .resolve(
+            fixture.repo.transport.clone(),
+            &fixture.coordinate,
+            &semver::VersionReq::STAR,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.record, fixture.repo.record);
+}
+
 #[tokio::test]
 async fn public_client_resolve_and_cli_fetch_install_use_admitted_v2_record() {
     let fixture = admitted_fixture(false, false);

@@ -35,6 +35,19 @@ fn key(actor: &str, seed: u8) -> AuthorizedKey {
 }
 
 fn publication_v2(identity: &StationIdentity) -> PublicationRecordV2 {
+    publication_v2_for_publisher(
+        identity,
+        PublisherIdentity::new(
+            ActorId::new("publisher").unwrap(),
+            Digest::blake3(b"publisher"),
+        ),
+    )
+}
+
+fn publication_v2_for_publisher(
+    identity: &StationIdentity,
+    publisher: PublisherIdentity,
+) -> PublicationRecordV2 {
     let coordinate: Coordinate = "@demo/demo".parse().unwrap();
     let version: CanonicalSemVer = "1.0.0".parse().unwrap();
     let digest = Digest::blake3(b"station-tool-v2-publication");
@@ -106,7 +119,7 @@ fn publication_v2(identity: &StationIdentity) -> PublicationRecordV2 {
         version,
         artifact,
         metadata: std::collections::BTreeMap::new(),
-        publisher: PublisherIdentity::new(ActorId::new("publisher").unwrap(), digest.clone()),
+        publisher,
         source,
         package,
         provenance: BuildProvenance::new(
@@ -431,6 +444,111 @@ fn generation_rejects_publication_without_authenticated_admission() {
         error
             .to_string()
             .contains("publication record has no authenticated admission event")
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn generation_rejects_publication_event_before_authenticated_admission() {
+    let (identity, policy, claim_receipt, claim, _) = fixture();
+    let owner = key("owner", 1);
+    let curator = key("curator", 2);
+    let publication = publication_v2_for_publisher(
+        &identity,
+        PublisherIdentity::new(owner.actor().clone(), owner.key_id()),
+    );
+
+    let mirror_body = EventBodyV2::Publication(StationEvent::add_mirror(
+        owner.actor().clone(),
+        publication.key(),
+        MirrorUrl::new("https://mirror.example.invalid/demo.capsule").unwrap(),
+    ));
+    let mirror = EventEnvelopeV2::new(
+        identity.clone(),
+        2,
+        "2026-01-01T00:00:01Z",
+        ActorId::new("recorder").unwrap(),
+        Some(claim.event_digest().clone()),
+        mirror_body,
+        vec![DetachedAuthorization::ActorSignature(
+            ActorSignature::new(
+                owner.actor().clone(),
+                AuthorizationRole::Owner,
+                owner.key_id(),
+                [0; 64],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+
+    let admission_body = EventBodyV2::AdmitPublication {
+        publication: publication.key(),
+        publication_digest: publication.publication_digest().clone(),
+    };
+    let admission_receipt = ReviewReceipt::for_body(
+        identity.station_id.clone(),
+        curator.actor().clone(),
+        ReviewDecision::Admit,
+        3,
+        &admission_body,
+    );
+    let admission_receipt_digest = admission_receipt.digest_for(&admission_body).unwrap();
+    let admission = EventEnvelopeV2::new(
+        identity.clone(),
+        3,
+        "2026-01-01T00:00:02Z",
+        ActorId::new("recorder").unwrap(),
+        Some(mirror.event_digest().clone()),
+        admission_body,
+        vec![
+            DetachedAuthorization::ActorSignature(
+                ActorSignature::new(
+                    owner.actor().clone(),
+                    AuthorizationRole::Owner,
+                    owner.key_id(),
+                    [0; 64],
+                )
+                .unwrap(),
+            ),
+            DetachedAuthorization::CuratorReview(CuratorReview::new(
+                curator.actor().clone(),
+                curator.key_id(),
+                admission_receipt_digest.clone(),
+                policy.digest(),
+                [0; 64],
+            )),
+        ],
+    )
+    .unwrap();
+
+    let root = TempDir::new().unwrap();
+    for envelope in [&claim, &mirror, &admission] {
+        write_file(root.path(), &event_target_path(envelope), envelope);
+    }
+    write_file(root.path(), &curator_policy_target_path(&policy), &policy);
+    for (receipt, body) in [
+        (&claim_receipt, claim.body()),
+        (&admission_receipt, admission.body()),
+    ] {
+        let path = review_receipt_target_path(&receipt.digest_for(body).unwrap()).unwrap();
+        write_file(root.path(), &path, receipt);
+    }
+    write_file(
+        root.path(),
+        &publication_target_path(&publication),
+        &publication,
+    );
+
+    let output_parent = TempDir::new().unwrap();
+    let output = output_parent.path().join("pages");
+    let config =
+        V2ValidationConfig::new(identity).with_verifier(DeterministicVerifier { accept: true });
+    let error = generate_v2_pages(root.path(), &output, &config).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("publication event precedes its authenticated admission event")
     );
     assert!(!output.exists());
 }
