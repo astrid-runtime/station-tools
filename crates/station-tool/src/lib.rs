@@ -2041,7 +2041,15 @@ struct SigningKeyInfo {
     key_id: String,
 }
 
-async fn sign_pages_async(
+/// Signs and verifies a generated Pages tree from an existing async runtime.
+///
+/// This is the async counterpart to [`sign_pages`]. Async binaries must call
+/// this entry point instead of constructing a nested Tokio runtime.
+///
+/// # Errors
+///
+/// See [`sign_pages`].
+pub async fn sign_pages_async(
     input: &Path,
     output: &Path,
     config: &SignConfig,

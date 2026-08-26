@@ -5,15 +5,18 @@ use super::scan::{build_trust_store, scan_repository, validate_relative};
 use super::{V2ValidationConfig, invalid};
 use crate::ToolError;
 use astrid_station_protocol::{
-    CuratorPolicy, Digest, EventEnvelopeV2, IncidentEvidence, PublicationRecordV2, RecoveryPolicy,
-    RecoveryPolicyActivation,
+    CuratorPolicy, Digest, EventBodyV2, EventEnvelopeV2, IncidentEvidence, PublicationKey,
+    PublicationRecordV2, RecoveryPolicy, RecoveryPolicyActivation, StationEvent, StationV2Ledger,
+    derive_lifecycle,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use tempfile::Builder;
+
+const IDENTITY_SHARD_SCHEMA: &str = "astrid.station.identity-shard.v1";
 
 pub fn event_target_path(envelope: &EventEnvelopeV2) -> String {
     format!(
@@ -100,7 +103,8 @@ pub fn generate_v2_pages(
 ) -> Result<V2GenerationReport, ToolError> {
     let scan = scan_repository(repository, config)?;
     let trust = build_trust_store(&scan)?;
-    replay_scan(&scan, config, config.verifier.as_deref(), &trust)?;
+    let ledger = replay_scan(&scan, config, config.verifier.as_deref(), &trust)?;
+    validate_publication_admissions(&scan.publications, &ledger)?;
     validate_output(output)?;
     if output.exists() {
         return Err(invalid(
@@ -160,6 +164,7 @@ pub fn generate_v2_pages(
         emit_target(stage, &mut targets, &target, &file.bytes)?;
         publication_count += 1;
     }
+    emit_identity_shards(stage, &mut targets, &scan.publications, &ledger)?;
     for (path, bytes, policy) in scan.recovery_policies.values() {
         let target = recovery_policy_target_path(policy);
         if path != &target {
@@ -249,6 +254,141 @@ pub fn generate_v2_pages(
         recovery_incident_count,
         deployment_ready: false,
     })
+}
+
+fn validate_publication_admissions(
+    publications: &[PublicationRecordV2],
+    ledger: &StationV2Ledger,
+) -> Result<(), ToolError> {
+    let mut admitted = BTreeMap::<PublicationKey, Digest>::new();
+    for envelope in ledger.envelopes() {
+        if let EventBodyV2::AdmitPublication {
+            publication,
+            publication_digest,
+        } = envelope.body()
+            && admitted
+                .insert(publication.clone(), publication_digest.clone())
+                .is_some()
+        {
+            return Err(invalid(
+                publication.to_string(),
+                "publication has more than one authenticated admission event",
+            ));
+        }
+    }
+    for publication in publications {
+        let key = publication.key();
+        let Some(admitted_digest) = admitted.remove(&key) else {
+            return Err(invalid(
+                key.to_string(),
+                "publication record has no authenticated admission event",
+            ));
+        };
+        if &admitted_digest != publication.publication_digest() {
+            return Err(invalid(
+                key.to_string(),
+                "publication admission digest does not match the immutable record",
+            ));
+        }
+    }
+    if let Some((publication, _)) = admitted.first_key_value() {
+        return Err(invalid(
+            publication.to_string(),
+            "authenticated admission has no immutable publication record",
+        ));
+    }
+    Ok(())
+}
+
+fn emit_identity_shards(
+    stage: &Path,
+    targets: &mut BTreeMap<String, TargetDigest>,
+    publications: &[PublicationRecordV2],
+    ledger: &StationV2Ledger,
+) -> Result<(), ToolError> {
+    let mut entries = (0..crate::IDENTITY_SHARD_COUNT)
+        .map(|shard| (shard, Vec::<Value>::new()))
+        .collect::<BTreeMap<_, _>>();
+    for publication in publications {
+        let key = publication.key();
+        let identity = format!("{}@{}", key.coordinate, key.version);
+        let shard = usize::from(blake3::hash(identity.as_bytes()).as_bytes()[0]);
+        let mut artifact_locations = publication
+            .artifact()
+            .locations
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for envelope in ledger.envelopes() {
+            if let EventBodyV2::Publication(StationEvent::AddMirror {
+                publication,
+                mirror,
+                ..
+            }) = envelope.body()
+                && publication == &key
+            {
+                artifact_locations.insert(mirror.clone());
+            }
+        }
+        let entry = serde_json::json!({
+            "identity": identity,
+            "namespace": key.coordinate.namespace.as_str(),
+            "name": key.coordinate.name.as_str(),
+            "version": key.version.to_string(),
+            "release_digest": publication.publication_digest().to_string(),
+            "object": publication_target_path(publication),
+            "status": lifecycle_status(ledger, &key)?,
+            "authoritative": true,
+            "artifact_locations": artifact_locations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        });
+        entries
+            .get_mut(&shard)
+            .ok_or_else(|| invalid("identity-shard", "derived shard is outside the fixed set"))?
+            .push(entry);
+    }
+    for shard_entries in entries.values_mut() {
+        shard_entries
+            .sort_by(|left, right| left["identity"].as_str().cmp(&right["identity"].as_str()));
+    }
+    for (shard, shard_entries) in entries {
+        let path = format!("shards/{shard:02x}.json");
+        let bytes = canonical_json_bytes(&serde_json::json!({
+            "schema": IDENTITY_SHARD_SCHEMA,
+            "shard": format!("{shard:02x}"),
+            "entries": shard_entries,
+        }))?;
+        emit_target(stage, targets, &path, &bytes)?;
+    }
+    Ok(())
+}
+
+fn lifecycle_status(
+    ledger: &StationV2Ledger,
+    key: &PublicationKey,
+) -> Result<&'static str, ToolError> {
+    let events = ledger
+        .envelopes()
+        .iter()
+        .filter_map(|envelope| match envelope.body() {
+            EventBodyV2::Publication(event) if event.publication() == key => Some(event.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let state = derive_lifecycle(&events).map_err(|error| invalid(key.to_string(), error))?;
+    if state.is_revoked() {
+        Ok("revoked")
+    } else if state.is_tombstoned() {
+        Ok("tombstoned")
+    } else if state.is_yanked() {
+        Ok("yanked")
+    } else if state.is_deprecated() {
+        Ok("deprecated")
+    } else {
+        Ok("active")
+    }
 }
 
 /// Alias for [`generate_v2_pages`].

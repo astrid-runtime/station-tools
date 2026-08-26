@@ -384,6 +384,32 @@ fn rejecting_receipt_never_authorizes_event() {
 #[test]
 fn generated_targets_include_event_policy_and_receipt() {
     let (identity, policy, receipt, envelope, _) = fixture();
+    let root = TempDir::new().unwrap();
+    write_file(root.path(), &event_target_path(&envelope), &envelope);
+    write_file(root.path(), &curator_policy_target_path(&policy), &policy);
+    let receipt_path =
+        review_receipt_target_path(&receipt.digest_for(envelope.body()).unwrap()).unwrap();
+    write_file(root.path(), &receipt_path, &receipt);
+    let output_parent = TempDir::new().unwrap();
+    let output = output_parent.path().join("pages");
+    let config =
+        V2ValidationConfig::new(identity).with_verifier(DeterministicVerifier { accept: true });
+    let report = generate_v2_pages(root.path(), &output, &config).unwrap();
+    assert_eq!(report.event_count, 1);
+    assert_eq!(report.policy_count, 1);
+    assert_eq!(report.receipt_count, 1);
+    assert_eq!(report.publication_count, 0);
+    let targets: Value =
+        serde_json::from_slice(&fs::read(output.join("_tuf-input/targets.json")).unwrap()).unwrap();
+    let map = targets["targets"].as_object().unwrap();
+    assert!(map.contains_key(&event_target_path(&envelope)));
+    assert!(map.contains_key(&curator_policy_target_path(&policy)));
+    assert!(map.contains_key(&receipt_path));
+}
+
+#[test]
+fn generation_rejects_publication_without_authenticated_admission() {
+    let (identity, policy, receipt, envelope, _) = fixture();
     let publication = publication_v2(&identity);
     let root = TempDir::new().unwrap();
     write_file(root.path(), &event_target_path(&envelope), &envelope);
@@ -400,23 +426,13 @@ fn generated_targets_include_event_policy_and_receipt() {
     let output = output_parent.path().join("pages");
     let config =
         V2ValidationConfig::new(identity).with_verifier(DeterministicVerifier { accept: true });
-    let report = generate_v2_pages(root.path(), &output, &config).unwrap();
-    assert_eq!(report.event_count, 1);
-    assert_eq!(report.policy_count, 1);
-    assert_eq!(report.receipt_count, 1);
-    assert_eq!(report.publication_count, 1);
-    let targets: Value =
-        serde_json::from_slice(&fs::read(output.join("_tuf-input/targets.json")).unwrap()).unwrap();
-    let map = targets["targets"].as_object().unwrap();
-    assert!(map.contains_key(&event_target_path(&envelope)));
-    assert!(map.contains_key(&curator_policy_target_path(&policy)));
-    assert!(map.contains_key(&receipt_path));
-    let publication_path = publication_target_path(&publication);
-    assert!(map.contains_key(&publication_path));
-    assert_eq!(
-        fs::read(output.join("v1").join(&publication_path)).unwrap(),
-        serde_json::to_vec(&publication).unwrap()
+    let error = generate_v2_pages(root.path(), &output, &config).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("publication record has no authenticated admission event")
     );
+    assert!(!output.exists());
 }
 
 #[test]

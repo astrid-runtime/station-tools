@@ -22,7 +22,7 @@ use astrid_station_protocol::{
 };
 use astrid_station_tool::v2::{V2ValidationConfig, generate_v2_pages};
 use astrid_station_tool::{
-    SignConfig, ValidationOutcome, generate_pages, sign_pages, validate_trees,
+    SignConfig, ValidationOutcome, generate_pages, sign_pages_async, validate_trees,
 };
 use clap::{Args, Parser, Subcommand};
 use std::fs::{self, File};
@@ -622,7 +622,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Publish(args) => run_publish(&cli, &store, args),
         Command::Event(args) => run_event(&cli, &store, args),
         Command::Recovery { command } => recovery::run(command, cli.json),
-        Command::Repository { command } => run_repository(&cli, command),
+        Command::Repository { command } => run_repository(&cli, command).await,
     }
 }
 
@@ -1619,7 +1619,7 @@ fn reject_event_symlinks(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, CliError> {
+async fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, CliError> {
     let config = v2::repository_authorization_config;
     match command {
         RepositoryCommand::Validate {
@@ -1735,7 +1735,7 @@ fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, Cli
             bootstrap_not_deployed,
             event_authorization,
         } => {
-            let report = sign_pages(
+            let report = sign_pages_async(
                 &input,
                 &output,
                 &SignConfig {
@@ -1754,7 +1754,8 @@ fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, Cli
                     bootstrap_not_deployed,
                     event_authorization,
                 },
-            )?;
+            )
+            .await?;
             if cli.json {
                 println!(
                     "{}",
@@ -1852,8 +1853,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepare_v2_cli_writes_unsigned_canonical_inputs_only() {
+    #[tokio::test]
+    async fn prepare_v2_cli_writes_unsigned_canonical_inputs_only() {
         let input = tempfile::tempdir().unwrap();
         let parent = tempfile::tempdir().unwrap();
         let output = parent.path().join("prepared");
@@ -1877,7 +1878,7 @@ mod tests {
             panic!("prepare-v2 did not parse as a repository command");
         };
         assert_eq!(
-            run_repository(&cli, command.clone()).unwrap(),
+            run_repository(&cli, command.clone()).await.unwrap(),
             ExitCode::SUCCESS
         );
         assert!(output.join("_tuf-input/targets.json").is_file());
