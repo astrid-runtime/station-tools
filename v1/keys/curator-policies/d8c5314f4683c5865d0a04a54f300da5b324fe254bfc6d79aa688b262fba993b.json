@@ -1,0 +1,1 @@
+{"schema":"astrid.station.curator-policy.v1","keys":[{"actor":"reviewer","descriptor":{"algorithm":"ed25519","public_key":"511c34a1a2cb521df16bb246b8de8e7997ce235c7e76b22a3d7503a24819dd8a"}}],"threshold":1}

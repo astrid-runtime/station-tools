@@ -1,0 +1,56 @@
+{
+  "signed": {
+    "_type": "targets",
+    "spec_version": "1.0.0",
+    "version": 1,
+    "expires": "2035-01-01T00:00:00Z",
+    "targets": {
+      "review-receipts/bd79c1dd1342509bdd47ed85527a2c69c463407986da77c4f59acd680441cbda.json": {
+        "length": 202,
+        "hashes": {
+          "sha256": "96904788b37100e223874d236f44284bef81f45036d7f3b21032eed666ee51b2"
+        }
+      },
+      "events/00000000000000000001-8ab6de4eeea292d32220e3c2745735778ec8e59b9ab60e6b9b15407503698d47.json": {
+        "length": 1524,
+        "hashes": {
+          "sha256": "7b2063ae2963b213362b309e90fa75a75bd651c14304949f276e34eca23e8e3d"
+        }
+      },
+      "events/00000000000000000002-b15ff63af445967df3ddc9c2ff8af5e8ede536e8976aadeabb38bcf280d52a8f.json": {
+        "length": 1414,
+        "hashes": {
+          "sha256": "39a2ff6c355061136454408299944d13e34ae696c155f0d299c6d1a87ac3f7f8"
+        }
+      },
+      "review-receipts/9ab3ef40b736abe6cb70d00cffc0b5bca17c2486715ed932b84cdf42c253aad3.json": {
+        "length": 202,
+        "hashes": {
+          "sha256": "0e4fc7299ef597dc93bf6d569a3ced4b6103cf6d4f97b05b244c8a4a26e9211a"
+        }
+      },
+      "records/demo/aos-cli/0.2.0.json": {
+        "length": 16572,
+        "hashes": {
+          "sha256": "eedd2fdf1fee005f4a92b16aa02798ed8ed502c229907e4969b49587b93b5928"
+        }
+      },
+      "keys/curator-policies/d8c5314f4683c5865d0a04a54f300da5b324fe254bfc6d79aa688b262fba993b.json": {
+        "length": 206,
+        "hashes": {
+          "sha256": "2326f5175ddbcf631593ce2f5ca13b084bad96e94bdbea86606d10ceb370607b"
+        }
+      }
+    },
+    "delegations": {
+      "keys": {},
+      "roles": []
+    }
+  },
+  "signatures": [
+    {
+      "keyid": "bfe1a83869e5bf574e3ff3acbb83f840de84a990d10059f3096f0bf4f2b90c10",
+      "sig": "c5caa6aa6955e530fe61a14f2d24bf292f9d16bef1cd565dbe863af1bb12290430cd372acc883e99357a545df556ef450cea0afe551fa80cd8d80a655016aa0e"
+    }
+  ]
+}
