@@ -4,8 +4,13 @@ use std::num::NonZeroU64;
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::super::{ActorId, Digest, StationError, StationResult, put_text, put_u64};
-use super::key::KeyDescriptor;
+use super::super::{ActorId, Digest, StationError, StationResult, put_digest, put_text, put_u64};
+use super::key::{KeyDescriptor, RECOVERY_POLICY_ACTIVATION_DOMAIN, RECOVERY_POLICY_DOMAIN};
+
+/// Fixed schema for an actor-bound station recovery policy.
+pub const RECOVERY_POLICY_SCHEMA: &str = "astrid.station.recovery-policy.v1";
+/// Fixed schema for an append-only recovery-policy activation object.
+pub const RECOVERY_POLICY_ACTIVATION_SCHEMA: &str = "astrid.station.recovery-policy-activation.v1";
 
 /// An actor-bound key in an owner or curator policy.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -177,6 +182,259 @@ impl KeyPolicy {
     /// Returns the non-zero threshold.
     pub const fn threshold(&self) -> NonZeroU64 {
         self.threshold
+    }
+}
+
+/// A non-empty actor-bound threshold policy used only by namespace recovery.
+///
+/// Recovery thresholds count distinct actors, not key ids.  An actor may have
+/// more than one enrolled key so that key rotation does not silently change
+/// the emergency quorum.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPolicy {
+    /// Fixed recovery-policy schema.
+    schema: String,
+    /// Canonical sorted actor-bound recovery keys.
+    keys: Vec<AuthorizedKey>,
+    /// Number of distinct recovery actors required.
+    threshold: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPolicyWire {
+    schema: String,
+    keys: Vec<AuthorizedKey>,
+    threshold: NonZeroU64,
+}
+
+impl<'de> Deserialize<'de> for RecoveryPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = RecoveryPolicyWire::deserialize(deserializer)?;
+        Self::from_parts(wire.schema, wire.keys, wire.threshold).map_err(de::Error::custom)
+    }
+}
+
+impl RecoveryPolicy {
+    /// Creates a recovery policy and canonicalizes its key ordering.
+    pub fn new(keys: Vec<AuthorizedKey>, threshold: NonZeroU64) -> StationResult<Self> {
+        let mut keys = keys;
+        sort_authorized_keys(&mut keys);
+        Self::from_parts(RECOVERY_POLICY_SCHEMA.to_owned(), keys, threshold)
+    }
+
+    /// Convenience constructor for an integer threshold.
+    pub fn from_u64(keys: Vec<AuthorizedKey>, threshold: u64) -> StationResult<Self> {
+        let threshold = NonZeroU64::new(threshold).ok_or(StationError::InvalidEvent(
+            "recovery policy threshold must be non-zero",
+        ))?;
+        Self::new(keys, threshold)
+    }
+
+    fn from_parts(
+        schema: String,
+        keys: Vec<AuthorizedKey>,
+        threshold: NonZeroU64,
+    ) -> StationResult<Self> {
+        let policy = Self {
+            schema,
+            keys,
+            threshold,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validates schema, canonical ordering, key uniqueness, and actor quorum.
+    pub fn validate(&self) -> StationResult<()> {
+        if self.schema != RECOVERY_POLICY_SCHEMA {
+            return Err(StationError::InvalidEvent(
+                "unsupported recovery policy schema",
+            ));
+        }
+        validate_key_set(&self.keys)?;
+        let actor_count = self
+            .keys
+            .iter()
+            .map(AuthorizedKey::actor)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if !threshold_fits(self.threshold, actor_count) {
+            return Err(StationError::InvalidEvent(
+                "recovery policy threshold exceeds distinct recovery actors",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns canonical bytes for content addressing.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        put_text(&mut bytes, &self.schema);
+        put_u64(&mut bytes, self.threshold.get());
+        put_u64(
+            &mut bytes,
+            u64::try_from(self.keys.len())
+                .expect("recovery policy key vector exceeds u64 wire capacity"),
+        );
+        for key in &self.keys {
+            bytes.extend_from_slice(&key.canonical_bytes());
+        }
+        bytes
+    }
+
+    /// Computes the immutable content address of this policy.
+    pub fn digest(&self) -> Digest {
+        let mut bytes = RECOVERY_POLICY_DOMAIN.to_vec();
+        bytes.extend_from_slice(&self.canonical_bytes());
+        Digest::blake3(&bytes)
+    }
+
+    /// Resolves a recovery key id to its actor-bound entry.
+    pub fn find(&self, key_id: &Digest) -> Option<&AuthorizedKey> {
+        self.keys.iter().find(|key| key.key_id() == *key_id)
+    }
+
+    /// Returns canonical recovery keys.
+    pub fn keys(&self) -> &[AuthorizedKey] {
+        &self.keys
+    }
+
+    /// Returns the distinct-actor threshold.
+    pub const fn threshold(&self) -> NonZeroU64 {
+        self.threshold
+    }
+
+    /// Returns the fixed policy schema.
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+/// An append-only activation of one materialized [`RecoveryPolicy`].
+///
+/// Activation objects are TUF-addressed records, not event authority.  A
+/// verifier must validate the complete epoch/prior chain and resolve the
+/// policy digest before accepting a recovery event.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPolicyActivation {
+    /// Fixed activation schema.
+    schema: String,
+    /// Monotonic activation epoch; the first activation is epoch zero.
+    epoch: u64,
+    /// Digest of the immediately prior activation, if any.
+    prior_activation_digest: Option<Digest>,
+    /// Digest of the materialized recovery policy.
+    policy_digest: Digest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPolicyActivationWire {
+    schema: String,
+    epoch: u64,
+    prior_activation_digest: Option<Digest>,
+    policy_digest: Digest,
+}
+
+impl<'de> Deserialize<'de> for RecoveryPolicyActivation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = RecoveryPolicyActivationWire::deserialize(deserializer)?;
+        let activation = Self {
+            schema: wire.schema,
+            epoch: wire.epoch,
+            prior_activation_digest: wire.prior_activation_digest,
+            policy_digest: wire.policy_digest,
+        };
+        activation.validate_shape().map_err(de::Error::custom)?;
+        Ok(activation)
+    }
+}
+
+impl RecoveryPolicyActivation {
+    /// Creates an activation record after checking epoch/prior shape.
+    pub fn new(
+        epoch: u64,
+        prior_activation_digest: Option<Digest>,
+        policy_digest: Digest,
+    ) -> StationResult<Self> {
+        let activation = Self {
+            schema: RECOVERY_POLICY_ACTIVATION_SCHEMA.to_owned(),
+            epoch,
+            prior_activation_digest,
+            policy_digest,
+        };
+        activation.validate_shape()?;
+        Ok(activation)
+    }
+
+    /// Validates schema-local epoch encoding. Chain validation is ledger/TUF
+    /// state and therefore happens when the activation is resolved.
+    pub fn validate_shape(&self) -> StationResult<()> {
+        if self.schema != RECOVERY_POLICY_ACTIVATION_SCHEMA {
+            return Err(StationError::InvalidEvent(
+                "unsupported recovery policy activation schema",
+            ));
+        }
+        if (self.epoch == 0 && self.prior_activation_digest.is_some())
+            || (self.epoch > 0 && self.prior_activation_digest.is_none())
+        {
+            return Err(StationError::InvalidEvent(
+                "recovery policy activation prior digest does not match epoch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns canonical activation bytes.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        put_text(&mut bytes, &self.schema);
+        put_u64(&mut bytes, self.epoch);
+        match &self.prior_activation_digest {
+            Some(digest) => {
+                bytes.push(1);
+                put_digest(&mut bytes, digest);
+            }
+            None => bytes.push(0),
+        }
+        put_digest(&mut bytes, &self.policy_digest);
+        bytes
+    }
+
+    /// Computes the immutable activation digest.
+    pub fn digest(&self) -> Digest {
+        let mut bytes = RECOVERY_POLICY_ACTIVATION_DOMAIN.to_vec();
+        bytes.extend_from_slice(&self.canonical_bytes());
+        Digest::blake3(&bytes)
+    }
+
+    /// Returns the activation epoch.
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Returns the prior activation digest.
+    pub fn prior_activation_digest(&self) -> Option<&Digest> {
+        self.prior_activation_digest.as_ref()
+    }
+
+    /// Returns the materialized recovery policy digest.
+    pub fn policy_digest(&self) -> &Digest {
+        &self.policy_digest
+    }
+
+    /// Returns the fixed activation schema.
+    pub fn schema(&self) -> &str {
+        &self.schema
     }
 }
 

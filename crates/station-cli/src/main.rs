@@ -10,13 +10,17 @@
 
 mod model;
 mod network;
+mod recovery;
 mod storage;
 mod v2;
 
 #[cfg(test)]
 mod failclosed;
 
-use astrid_station_protocol::StationError;
+use astrid_station_protocol::{
+    Ed25519EventV2Verifier, StationError, StationId, StationIdentity, TrustRootFingerprint,
+};
+use astrid_station_tool::v2::{V2ValidationConfig, generate_v2_pages};
 use astrid_station_tool::{
     SignConfig, ValidationOutcome, generate_pages, sign_pages, validate_trees,
 };
@@ -229,6 +233,11 @@ enum Command {
     Publish(PublishArgs),
     /// Prepare one authorization-bound lifecycle event offline.
     Event(EventArgs),
+    /// Prepare or assemble an offline frozen-namespace recovery ceremony.
+    Recovery {
+        #[command(subcommand)]
+        command: recovery::RecoveryCommand,
+    },
     /// Validate or generate/sign a Station repository tree.
     Repository {
         #[command(subcommand)]
@@ -538,6 +547,18 @@ enum RepositoryCommand {
         #[arg(long)]
         event_authorization: Option<String>,
     },
+    /// Validate event-v2/recovery objects and prepare unsigned canonical TUF inputs.
+    PrepareV2 {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = "astrid")]
+        station_id: String,
+        /// Exact tagged digest of the Station trust root.
+        #[arg(long)]
+        trust_root: String,
+    },
     /// Sign and verify a generated Pages tree.
     #[command(name = "sign-pages", visible_alias = "sign")]
     SignPages {
@@ -600,6 +621,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Install(args) => run_install(&cli, &store, &paths, args).await,
         Command::Publish(args) => run_publish(&cli, &store, args),
         Command::Event(args) => run_event(&cli, &store, args),
+        Command::Recovery { command } => recovery::run(command, cli.json),
         Command::Repository { command } => run_repository(&cli, command),
     }
 }
@@ -1658,6 +1680,43 @@ fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, Cli
             }
             Ok(ExitCode::SUCCESS)
         }
+        RepositoryCommand::PrepareV2 {
+            input,
+            output,
+            station_id,
+            trust_root,
+        } => {
+            let station_id =
+                StationId::new(station_id).map_err(|source| CliError::InvalidInput {
+                    field: "station-id",
+                    message: source.to_string(),
+                })?;
+            let trust_root = TrustRootFingerprint::parse(&trust_root).map_err(|source| {
+                CliError::InvalidInput {
+                    field: "trust-root",
+                    message: source.to_string(),
+                }
+            })?;
+            let config = V2ValidationConfig::new(StationIdentity::new(station_id, trust_root))
+                .with_verifier(Ed25519EventV2Verifier::new());
+            let report = generate_v2_pages(&input, &output, &config)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|source| {
+                        CliError::Serialize {
+                            message: source.to_string(),
+                        }
+                    })?
+                );
+            } else {
+                println!(
+                    "prepared {} unsigned v2 target(s), including {} recovery policy activation(s), generation {}",
+                    report.target_count, report.recovery_activation_count, report.generation
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         RepositoryCommand::SignPages {
             input,
             output,
@@ -1734,6 +1793,7 @@ mod tests {
             "install",
             "publish",
             "event",
+            "recovery",
             "repository",
         ] {
             assert!(help.contains(command), "top-level help omitted {command}");
@@ -1754,7 +1814,7 @@ mod tests {
             .expect("repository command")
             .render_help()
             .to_string();
-        for command in ["validate", "generate", "sign-pages"] {
+        for command in ["validate", "generate", "prepare-v2", "sign-pages"] {
             assert!(
                 repository_help.contains(command),
                 "repository help omitted {command}"
@@ -1770,6 +1830,59 @@ mod tests {
             .to_string();
         assert!(sign_help.contains("--bootstrap-not-deployed"));
         assert!(sign_help.contains("no prior deployment"));
+        let prepare_help = Cli::command()
+            .find_subcommand_mut("repository")
+            .expect("repository command")
+            .find_subcommand_mut("prepare-v2")
+            .expect("prepare-v2 command")
+            .render_long_help()
+            .to_string();
+        assert!(prepare_help.contains("--trust-root"));
+        assert!(prepare_help.contains("unsigned canonical TUF inputs"));
+        let recovery_help = Cli::command()
+            .find_subcommand_mut("recovery")
+            .expect("recovery command")
+            .render_help()
+            .to_string();
+        for command in ["prepare", "assemble"] {
+            assert!(
+                recovery_help.contains(command),
+                "recovery help omitted {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_v2_cli_writes_unsigned_canonical_inputs_only() {
+        let input = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("prepared");
+        let output_arg = output.to_string_lossy().into_owned();
+        let input_arg = input.path().to_string_lossy().into_owned();
+        let cli = Cli::try_parse_from([
+            "astrid-station",
+            "repository",
+            "prepare-v2",
+            "--input",
+            &input_arg,
+            "--output",
+            &output_arg,
+            "--station-id",
+            "astrid",
+            "--trust-root",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .unwrap();
+        let Command::Repository { command } = &cli.command else {
+            panic!("prepare-v2 did not parse as a repository command");
+        };
+        assert_eq!(
+            run_repository(&cli, command.clone()).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(output.join("_tuf-input/targets.json").is_file());
+        assert!(output.join("_tuf-input/snapshot.json").is_file());
+        assert!(!output.join("metadata").exists());
     }
 
     #[test]

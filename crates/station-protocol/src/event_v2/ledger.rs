@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::{ActorId, Namespace, StationError, StationIdentity, StationResult};
+use super::super::{ActorId, Digest, Namespace, StationError, StationIdentity, StationResult};
 use super::authorization::{AuthorizationRole, DetachedAuthorization};
 use super::event::{EventBodyV2, EventEnvelopeV2};
 use super::namespace::{RevokeMode, RevokeNamespaceKey};
-use super::policy::{KeyPolicy, OwnerAuthorityState, sort_authorized_keys, threshold_satisfied};
+use super::policy::{
+    KeyPolicy, OwnerAuthorityState, RecoveryPolicy, RecoveryPolicyActivation, sort_authorized_keys,
+    threshold_satisfied,
+};
 use super::trust::{
     CuratorPolicyResolver, EventV2Verifier, ReviewReceiptResolver, V2TrustStore,
     verify_review_receipt,
@@ -19,6 +22,10 @@ pub struct StationV2Ledger {
     identity: StationIdentity,
     envelopes: Vec<EventEnvelopeV2>,
     namespaces: BTreeMap<Namespace, OwnerAuthorityState>,
+    owner_key_history: BTreeMap<Namespace, BTreeSet<super::super::Digest>>,
+    recovered_frozen_events: BTreeSet<super::super::Digest>,
+    max_recovery_activation_epoch: Option<u64>,
+    max_recovery_activation_digest: Option<Digest>,
 }
 
 impl StationV2Ledger {
@@ -28,6 +35,10 @@ impl StationV2Ledger {
             identity,
             envelopes: Vec::new(),
             namespaces: BTreeMap::new(),
+            owner_key_history: BTreeMap::new(),
+            recovered_frozen_events: BTreeSet::new(),
+            max_recovery_activation_epoch: None,
+            max_recovery_activation_digest: None,
         }
     }
 
@@ -95,6 +106,16 @@ impl StationV2Ledger {
             &next_namespaces,
         )?;
         self.apply_body(&mut next_namespaces, &envelope)?;
+        if let EventBodyV2::RecoverNamespace {
+            recovery_policy_activation_digest,
+            ..
+        } = envelope.body()
+        {
+            let activation =
+                policies.resolve_recovery_policy_activation(recovery_policy_activation_digest)?;
+            self.max_recovery_activation_epoch = Some(activation.epoch());
+            self.max_recovery_activation_digest = Some(recovery_policy_activation_digest.clone());
+        }
         self.namespaces = next_namespaces;
         self.envelopes.push(envelope);
         Ok(())
@@ -122,7 +143,7 @@ impl StationV2Ledger {
                     EventBodyV2::RevokeNamespaceKey(RevokeNamespaceKey {
                         mode: RevokeMode::Emergency,
                         ..
-                    })
+                    }) | EventBodyV2::RecoverNamespace { .. }
                 )
             {
                 return Err(StationError::InvalidEvent(
@@ -142,51 +163,124 @@ impl StationV2Ledger {
             EventBodyV2::NamespaceTransfer(transfer) => {
                 incoming_policy = Some(&transfer.incoming_policy)
             }
+            EventBodyV2::RecoverNamespace { new_policy, .. } => incoming_policy = Some(new_policy),
             _ => {}
         }
         let mut owner_ids = BTreeSet::new();
         let mut incoming_ids = BTreeSet::new();
+        let mut recovery_actor_ids = BTreeSet::<ActorId>::new();
+        let mut recovery_key_ids = BTreeSet::<Digest>::new();
+        let mut incoming_actor_ids = BTreeSet::<ActorId>::new();
+        let mut curator_key_ids = BTreeSet::<Digest>::new();
         // Owner/incoming thresholds count distinct key ids; curator
         // thresholds count distinct reviewer actors even when keys rotate.
         let mut curator_ids = BTreeSet::<ActorId>::new();
         let mut curator_policy_digest = None;
         let mut curator_threshold = None;
+        let recovery_context = match envelope.body() {
+            EventBodyV2::RecoverNamespace {
+                recovery_policy_activation_digest,
+                ..
+            } => Some(resolve_recovery_context(
+                policies,
+                recovery_policy_activation_digest,
+            )?),
+            _ => None,
+        };
+        if let Some((activation, _)) = recovery_context.as_ref()
+            && let Some(max_epoch) = self.max_recovery_activation_epoch
+            && (activation.epoch() < max_epoch
+                || (activation.epoch() == max_epoch
+                    && self.max_recovery_activation_digest.as_ref()
+                        != Some(envelope_recovery_activation_digest(envelope)?)))
+        {
+            return Err(StationError::InvalidEvent(
+                "recovery activation rolled back or equivocated",
+            ));
+        }
         for authorization in envelope.authorizations() {
             let statement = envelope.authorization_statement(authorization);
+            statement.validate()?;
             let statement_digest = statement.digest();
             match authorization {
-                DetachedAuthorization::ActorSignature(entry) => {
-                    let policy = match entry.role {
-                        AuthorizationRole::Owner => owner_policy,
-                        AuthorizationRole::IncomingOwner => incoming_policy,
-                        AuthorizationRole::StationCurator => None,
+                DetachedAuthorization::ActorSignature(entry) => match entry.role {
+                    AuthorizationRole::Owner | AuthorizationRole::IncomingOwner => {
+                        let policy = match entry.role {
+                            AuthorizationRole::Owner => owner_policy,
+                            AuthorizationRole::IncomingOwner => incoming_policy,
+                            AuthorizationRole::StationRecovery
+                            | AuthorizationRole::StationCurator => None,
+                        }
+                        .ok_or(StationError::InvalidEvent("actor policy is missing"))?;
+                        let key = policy
+                            .find(&entry.key_id)
+                            .ok_or(StationError::InvalidEvent(
+                                "authorization key id is not in the active policy",
+                            ))?;
+                        if key.actor != entry.actor {
+                            return Err(StationError::InvalidEvent(
+                                "authorization actor does not match key policy actor",
+                            ));
+                        }
+                        if !verifier.verify(&statement_digest, &entry.signature, &key.descriptor) {
+                            return Err(StationError::InvalidEvent(
+                                "actor signature verification failed",
+                            ));
+                        }
+                        match entry.role {
+                            AuthorizationRole::Owner => {
+                                owner_ids.insert(entry.key_id.clone());
+                            }
+                            AuthorizationRole::IncomingOwner => {
+                                incoming_ids.insert(entry.key_id.clone());
+                                incoming_actor_ids.insert(entry.actor.clone());
+                            }
+                            AuthorizationRole::StationRecovery
+                            | AuthorizationRole::StationCurator => unreachable!(),
+                        }
                     }
-                    .ok_or(StationError::InvalidEvent("actor policy is missing"))?;
-                    let key = policy
-                        .find(&entry.key_id)
-                        .ok_or(StationError::InvalidEvent(
-                            "authorization key id is not in the active policy",
-                        ))?;
-                    if key.actor != entry.actor {
+                    AuthorizationRole::StationRecovery => {
+                        let (_, policy) = recovery_context.as_ref().ok_or(
+                            StationError::InvalidEvent("recovery policy activation is missing"),
+                        )?;
+                        if statement.recovery_policy_activation_digest.as_ref()
+                            != match envelope.body() {
+                                EventBodyV2::RecoverNamespace {
+                                    recovery_policy_activation_digest,
+                                    ..
+                                } => Some(recovery_policy_activation_digest),
+                                _ => None,
+                            }
+                        {
+                            return Err(StationError::InvalidEvent(
+                                "recovery authorization activation binding mismatch",
+                            ));
+                        }
+                        let key = policy
+                            .find(&entry.key_id)
+                            .ok_or(StationError::InvalidEvent(
+                                "recovery authorization key is not in the activated policy",
+                            ))?;
+                        if key.actor != entry.actor
+                            || !verifier.verify(
+                                &statement_digest,
+                                &entry.signature,
+                                &key.descriptor,
+                            )
+                        {
+                            return Err(StationError::InvalidEvent(
+                                "recovery actor signature verification failed",
+                            ));
+                        }
+                        recovery_actor_ids.insert(entry.actor.clone());
+                        recovery_key_ids.insert(entry.key_id.clone());
+                    }
+                    AuthorizationRole::StationCurator => {
                         return Err(StationError::InvalidEvent(
-                            "authorization actor does not match key policy actor",
+                            "curator signatures use curator review receipts",
                         ));
                     }
-                    if !verifier.verify(&statement_digest, &entry.signature, &key.descriptor) {
-                        return Err(StationError::InvalidEvent(
-                            "actor signature verification failed",
-                        ));
-                    }
-                    match entry.role {
-                        AuthorizationRole::Owner => {
-                            owner_ids.insert(entry.key_id.clone());
-                        }
-                        AuthorizationRole::IncomingOwner => {
-                            incoming_ids.insert(entry.key_id.clone());
-                        }
-                        AuthorizationRole::StationCurator => unreachable!(),
-                    }
-                }
+                },
                 DetachedAuthorization::CuratorReview(entry) => {
                     let policy = policies.resolve_curator_policy(&entry.curator_policy_digest)?;
                     policy.validate()?;
@@ -228,6 +322,7 @@ impl StationV2Ledger {
                         ));
                     }
                     curator_ids.insert(entry.reviewer.clone());
+                    curator_key_ids.insert(entry.key_id.clone());
                 }
             }
         }
@@ -267,6 +362,107 @@ impl StationV2Ledger {
             if !threshold_satisfied(policy.threshold(), incoming_ids.len()) {
                 return Err(StationError::InvalidEvent(
                     "incoming threshold is not satisfied",
+                ));
+            }
+        }
+        if let EventBodyV2::RecoverNamespace {
+            namespace,
+            frozen_by_event,
+            new_owner: _,
+            new_policy,
+            recovery_policy_activation_digest: _,
+            curator_policy_digest: expected_curator_policy,
+            incident_digest,
+        } = envelope.body()
+        {
+            let Some((activation, recovery_policy)) = recovery_context.as_ref() else {
+                return Err(StationError::InvalidEvent(
+                    "recovery policy activation is missing",
+                ));
+            };
+            let Some(OwnerAuthorityState::Frozen {
+                frozen_by_event: state_frozen_by_event,
+                ..
+            }) = namespaces.get(namespace)
+            else {
+                return Err(StationError::InvalidEvent(
+                    "recovery requires an exactly frozen namespace",
+                ));
+            };
+            if state_frozen_by_event != frozen_by_event {
+                return Err(StationError::InvalidEvent(
+                    "recovery frozen event does not match namespace state",
+                ));
+            }
+            if self.recovered_frozen_events.contains(frozen_by_event) {
+                return Err(StationError::InvalidEvent(
+                    "frozen event has already been recovered",
+                ));
+            }
+            if !threshold_satisfied(recovery_policy.threshold(), recovery_actor_ids.len()) {
+                return Err(StationError::InvalidEvent(
+                    "recovery actor threshold is not satisfied",
+                ));
+            }
+            if !threshold_satisfied(new_policy.threshold(), incoming_ids.len()) {
+                return Err(StationError::InvalidEvent(
+                    "incoming owner threshold is not satisfied",
+                ));
+            }
+            let curator_threshold = curator_threshold.ok_or(StationError::InvalidEvent(
+                "curator policy is missing for recovery",
+            ))?;
+            if !threshold_satisfied(curator_threshold, curator_ids.len()) {
+                return Err(StationError::InvalidEvent(
+                    "curator threshold is not satisfied for recovery",
+                ));
+            }
+            if curator_policy_digest.as_ref() != Some(expected_curator_policy)
+                || policies.current_curator_policy()?.as_ref() != Some(expected_curator_policy)
+            {
+                return Err(StationError::InvalidEvent(
+                    "recovery does not use one current curator policy",
+                ));
+            }
+            if actor_sets_overlap(&recovery_actor_ids, &incoming_actor_ids)
+                || actor_sets_overlap(&recovery_actor_ids, &curator_ids)
+                || actor_sets_overlap(&incoming_actor_ids, &curator_ids)
+                || recovery_key_ids
+                    .iter()
+                    .any(|key| incoming_ids.contains(key))
+                || recovery_key_ids
+                    .iter()
+                    .any(|key| curator_key_ids.contains(key))
+                || incoming_ids.iter().any(|key| curator_key_ids.contains(key))
+            {
+                return Err(StationError::InvalidEvent(
+                    "recovery authority role sets are not disjoint",
+                ));
+            }
+            if new_policy.keys().iter().any(|key| {
+                self.owner_key_history
+                    .get(namespace)
+                    .is_some_and(|history| history.contains(&key.key_id()))
+            }) {
+                return Err(StationError::InvalidEvent(
+                    "recovery new-owner key was used in prior owner history",
+                ));
+            }
+            let evidence = policies.resolve_incident_evidence(incident_digest)?;
+            evidence.validate()?;
+            if evidence.digest() != *incident_digest
+                || evidence.station_id() != &self.identity.station_id
+                || evidence.namespace() != namespace
+                || evidence.frozen_by_event() != frozen_by_event
+            {
+                return Err(StationError::InvalidEvent(
+                    "incident evidence does not bind the recovery",
+                ));
+            }
+            let resolved_policy_digest = recovery_policy.digest();
+            if activation.policy_digest() != &resolved_policy_digest {
+                return Err(StationError::InvalidEvent(
+                    "recovery policy activation policy digest mismatch",
                 ));
             }
         }
@@ -325,7 +521,7 @@ impl StationV2Ledger {
     }
 
     fn apply_body(
-        &self,
+        &mut self,
         namespaces: &mut BTreeMap<Namespace, OwnerAuthorityState>,
         envelope: &EventEnvelopeV2,
     ) -> StationResult<()> {
@@ -340,6 +536,15 @@ impl StationV2Ledger {
                         owner: claim.owner.clone(),
                         policy: claim.owner_policy.clone(),
                     },
+                );
+                self.owner_key_history.insert(
+                    claim.namespace.clone(),
+                    claim
+                        .owner_policy
+                        .keys()
+                        .iter()
+                        .map(|key| key.key_id())
+                        .collect(),
                 );
             }
             EventBodyV2::NamespaceTransfer(transfer) => {
@@ -361,6 +566,16 @@ impl StationV2Ledger {
                         policy: transfer.incoming_policy.clone(),
                     },
                 );
+                self.owner_key_history
+                    .entry(transfer.namespace.clone())
+                    .or_default()
+                    .extend(
+                        transfer
+                            .incoming_policy
+                            .keys()
+                            .iter()
+                            .map(|key| key.key_id()),
+                    );
             }
             EventBodyV2::RotateNamespaceKey(rotation) => {
                 let state = namespaces
@@ -383,6 +598,10 @@ impl StationV2Ledger {
                         policy: next,
                     },
                 );
+                self.owner_key_history
+                    .entry(rotation.namespace.clone())
+                    .or_default()
+                    .extend(rotation.add.iter().map(|key| key.key_id()));
             }
             EventBodyV2::RevokeNamespaceKey(revocation) => {
                 let state = namespaces
@@ -448,6 +667,43 @@ impl StationV2Ledger {
                     }
                 }
             }
+            EventBodyV2::RecoverNamespace {
+                namespace,
+                frozen_by_event,
+                new_owner,
+                new_policy,
+                ..
+            } => {
+                let state = namespaces
+                    .get(namespace)
+                    .ok_or(StationError::InvalidEvent("namespace is not claimed"))?;
+                let OwnerAuthorityState::Frozen {
+                    frozen_by_event: state_frozen_by_event,
+                    ..
+                } = state
+                else {
+                    return Err(StationError::InvalidEvent(
+                        "recovery requires a frozen namespace",
+                    ));
+                };
+                if state_frozen_by_event != frozen_by_event {
+                    return Err(StationError::InvalidEvent(
+                        "recovery frozen event does not match state",
+                    ));
+                }
+                namespaces.insert(
+                    namespace.clone(),
+                    OwnerAuthorityState::Active {
+                        owner: new_owner.clone(),
+                        policy: new_policy.clone(),
+                    },
+                );
+                self.owner_key_history
+                    .entry(namespace.clone())
+                    .or_default()
+                    .extend(new_policy.keys().iter().map(|key| key.key_id()));
+                self.recovered_frozen_events.insert(frozen_by_event.clone());
+            }
             EventBodyV2::AdmitPublication { .. } | EventBodyV2::Publication(_) => {}
         }
         Ok(())
@@ -464,5 +720,93 @@ fn body_namespace(body: &EventBodyV2) -> Option<&Namespace> {
         EventBodyV2::NamespaceTransfer(transfer) => Some(&transfer.namespace),
         EventBodyV2::RotateNamespaceKey(rotation) => Some(&rotation.namespace),
         EventBodyV2::RevokeNamespaceKey(revocation) => Some(&revocation.namespace),
+        EventBodyV2::RecoverNamespace { namespace, .. } => Some(namespace),
+    }
+}
+
+fn actor_sets_overlap(left: &BTreeSet<ActorId>, right: &BTreeSet<ActorId>) -> bool {
+    left.iter().any(|actor| right.contains(actor))
+}
+
+fn envelope_recovery_activation_digest(envelope: &EventEnvelopeV2) -> StationResult<&Digest> {
+    let EventBodyV2::RecoverNamespace {
+        recovery_policy_activation_digest,
+        ..
+    } = envelope.body()
+    else {
+        return Err(StationError::InvalidEvent(
+            "recovery activation digest is missing",
+        ));
+    };
+    Ok(recovery_policy_activation_digest)
+}
+
+fn resolve_recovery_context(
+    policies: &dyn CuratorPolicyResolver,
+    activation_digest: &Digest,
+) -> StationResult<(RecoveryPolicyActivation, RecoveryPolicy)> {
+    let current_digest =
+        policies
+            .current_recovery_policy_activation()?
+            .ok_or(StationError::InvalidEvent(
+                "current recovery policy activation pointer is missing",
+            ))?;
+    if current_digest != *activation_digest {
+        return Err(StationError::InvalidEvent(
+            "recovery policy activation is not current",
+        ));
+    }
+    let activation = policies.resolve_recovery_policy_activation(activation_digest)?;
+    activation.validate_shape()?;
+    if activation.digest() != *activation_digest {
+        return Err(StationError::InvalidEvent(
+            "recovery policy activation digest does not match target",
+        ));
+    }
+    let mut seen_activations = BTreeSet::new();
+    let mut seen_policies = BTreeSet::new();
+    let mut cursor = activation.clone();
+    loop {
+        let cursor_digest = cursor.digest();
+        if !seen_activations.insert(cursor_digest) {
+            return Err(StationError::InvalidEvent(
+                "recovery policy activation chain contains a cycle",
+            ));
+        }
+        cursor.validate_shape()?;
+        if !seen_policies.insert(cursor.policy_digest().clone()) {
+            return Err(StationError::InvalidEvent(
+                "retired recovery policy was reactivated",
+            ));
+        }
+        let policy = policies.resolve_recovery_policy(cursor.policy_digest())?;
+        policy.validate()?;
+        if policy.digest() != *cursor.policy_digest() {
+            return Err(StationError::InvalidEvent(
+                "recovery policy digest does not match activation",
+            ));
+        }
+        let Some(prior_digest) = cursor.prior_activation_digest() else {
+            if cursor.epoch() != 0 {
+                return Err(StationError::InvalidEvent(
+                    "recovery activation chain does not start at epoch zero",
+                ));
+            }
+            let policy = policies.resolve_recovery_policy(activation.policy_digest())?;
+            return Ok((activation, policy));
+        };
+        let prior = policies.resolve_recovery_policy_activation(prior_digest)?;
+        let expected_epoch = prior
+            .epoch()
+            .checked_add(1)
+            .ok_or(StationError::InvalidEvent(
+                "recovery activation epoch overflow",
+            ))?;
+        if cursor.epoch() != expected_epoch || prior.digest() != *prior_digest {
+            return Err(StationError::InvalidEvent(
+                "recovery policy activation epoch/prior chain mismatch",
+            ));
+        }
+        cursor = prior;
     }
 }

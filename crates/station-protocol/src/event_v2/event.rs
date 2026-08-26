@@ -1,5 +1,5 @@
 use serde::de;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::super::{
     ActorId, Digest, Namespace, PublicationKey, StationError, StationEvent, StationEventKind,
@@ -9,12 +9,11 @@ use super::super::{
 use super::authorization::{AuthorizationRole, AuthorizationStatement, DetachedAuthorization};
 use super::key::{EVENT_BODY_DOMAIN, EVENT_DOMAIN_V2, EVENT_SCHEMA_V2};
 use super::namespace::{
-    NamespaceClaimV2, NamespaceTransferV2, RevokeNamespaceKey, RotateNamespaceKey,
+    NamespaceClaimV2, NamespaceTransferV2, RevokeMode, RevokeNamespaceKey, RotateNamespaceKey,
 };
 
 /// A typed v2 event body.  The body determines the authorization subject.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EventBodyV2 {
     /// Admit a new immutable publication.
     AdmitPublication {
@@ -33,6 +32,227 @@ pub enum EventBodyV2 {
     RotateNamespaceKey(RotateNamespaceKey),
     /// Revoke namespace keys.
     RevokeNamespaceKey(RevokeNamespaceKey),
+    /// Recover a namespace from an exact frozen event using three distinct
+    /// non-substitutable authority roles.
+    RecoverNamespace {
+        /// Namespace being recovered.
+        namespace: Namespace,
+        /// Exact emergency-freeze event digest.
+        frozen_by_event: Digest,
+        /// New owner actor.
+        new_owner: ActorId,
+        /// New owner key policy.
+        new_policy: super::policy::KeyPolicy,
+        /// Exact current recovery-policy activation digest.
+        recovery_policy_activation_digest: Digest,
+        /// Exact current curator-policy digest required for receipts.
+        curator_policy_digest: Digest,
+        /// Materialized incident-evidence digest.
+        incident_digest: Digest,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+enum EventBodyV2Wire {
+    AdmitPublication {
+        publication: PublicationKey,
+        publication_digest: Digest,
+    },
+    Publication {
+        event: StationEvent,
+    },
+    NamespaceClaim {
+        namespace: Namespace,
+        owner: ActorId,
+        owner_policy: super::policy::KeyPolicy,
+        security_contact: String,
+        #[serde(rename = "repository_url")]
+        repository: super::super::MirrorUrl,
+        github_owner_id: u64,
+        github_repository_id: u64,
+        license: String,
+        reserved_authority: Option<StationId>,
+    },
+    NamespaceTransfer {
+        namespace: Namespace,
+        from_owner: ActorId,
+        to_owner: ActorId,
+        incoming_policy: super::policy::KeyPolicy,
+    },
+    RotateNamespaceKey {
+        namespace: Namespace,
+        add: Vec<super::policy::AuthorizedKey>,
+        retire: Vec<Digest>,
+        threshold: std::num::NonZeroU64,
+    },
+    RevokeNamespaceKey {
+        namespace: Namespace,
+        key_ids: Vec<Digest>,
+        reason: String,
+        mode: RevokeMode,
+    },
+    RecoverNamespace {
+        namespace: Namespace,
+        frozen_by_event: Digest,
+        new_owner: ActorId,
+        new_policy: super::policy::KeyPolicy,
+        recovery_policy_activation_digest: Digest,
+        curator_policy_digest: Digest,
+        incident_digest: Digest,
+    },
+}
+
+impl Serialize for EventBodyV2 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let wire = match self {
+            Self::AdmitPublication {
+                publication,
+                publication_digest,
+            } => EventBodyV2Wire::AdmitPublication {
+                publication: publication.clone(),
+                publication_digest: publication_digest.clone(),
+            },
+            Self::Publication(event) => EventBodyV2Wire::Publication {
+                event: event.clone(),
+            },
+            Self::NamespaceClaim(claim) => EventBodyV2Wire::NamespaceClaim {
+                namespace: claim.namespace.clone(),
+                owner: claim.owner.clone(),
+                owner_policy: claim.owner_policy.clone(),
+                security_contact: claim.security_contact.clone(),
+                repository: claim.repository.clone(),
+                github_owner_id: claim.github_owner_id,
+                github_repository_id: claim.github_repository_id,
+                license: claim.license.clone(),
+                reserved_authority: claim.reserved_authority.clone(),
+            },
+            Self::NamespaceTransfer(transfer) => EventBodyV2Wire::NamespaceTransfer {
+                namespace: transfer.namespace.clone(),
+                from_owner: transfer.from_owner.clone(),
+                to_owner: transfer.to_owner.clone(),
+                incoming_policy: transfer.incoming_policy.clone(),
+            },
+            Self::RotateNamespaceKey(rotation) => EventBodyV2Wire::RotateNamespaceKey {
+                namespace: rotation.namespace.clone(),
+                add: rotation.add.clone(),
+                retire: rotation.retire.clone(),
+                threshold: rotation.threshold,
+            },
+            Self::RevokeNamespaceKey(revocation) => EventBodyV2Wire::RevokeNamespaceKey {
+                namespace: revocation.namespace.clone(),
+                key_ids: revocation.key_ids.clone(),
+                reason: revocation.reason.clone(),
+                mode: revocation.mode,
+            },
+            Self::RecoverNamespace {
+                namespace,
+                frozen_by_event,
+                new_owner,
+                new_policy,
+                recovery_policy_activation_digest,
+                curator_policy_digest,
+                incident_digest,
+            } => EventBodyV2Wire::RecoverNamespace {
+                namespace: namespace.clone(),
+                frozen_by_event: frozen_by_event.clone(),
+                new_owner: new_owner.clone(),
+                new_policy: new_policy.clone(),
+                recovery_policy_activation_digest: recovery_policy_activation_digest.clone(),
+                curator_policy_digest: curator_policy_digest.clone(),
+                incident_digest: incident_digest.clone(),
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EventBodyV2 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = EventBodyV2Wire::deserialize(deserializer)?;
+        let body = match wire {
+            EventBodyV2Wire::AdmitPublication {
+                publication,
+                publication_digest,
+            } => Self::AdmitPublication {
+                publication,
+                publication_digest,
+            },
+            EventBodyV2Wire::Publication { event } => Self::Publication(event),
+            EventBodyV2Wire::NamespaceClaim {
+                namespace,
+                owner,
+                owner_policy,
+                security_contact,
+                repository,
+                github_owner_id,
+                github_repository_id,
+                license,
+                reserved_authority,
+            } => NamespaceClaimV2::new(
+                namespace,
+                owner,
+                owner_policy,
+                security_contact,
+                repository,
+                github_owner_id,
+                github_repository_id,
+                license,
+                reserved_authority,
+            )
+            .map(Self::NamespaceClaim)
+            .map_err(de::Error::custom)?,
+            EventBodyV2Wire::NamespaceTransfer {
+                namespace,
+                from_owner,
+                to_owner,
+                incoming_policy,
+            } => NamespaceTransferV2::new(namespace, from_owner, to_owner, incoming_policy)
+                .map(Self::NamespaceTransfer)
+                .map_err(de::Error::custom)?,
+            EventBodyV2Wire::RotateNamespaceKey {
+                namespace,
+                add,
+                retire,
+                threshold,
+            } => RotateNamespaceKey::new(namespace, add, retire, threshold)
+                .map(Self::RotateNamespaceKey)
+                .map_err(de::Error::custom)?,
+            EventBodyV2Wire::RevokeNamespaceKey {
+                namespace,
+                key_ids,
+                reason,
+                mode,
+            } => RevokeNamespaceKey::new(namespace, key_ids, reason, mode)
+                .map(Self::RevokeNamespaceKey)
+                .map_err(de::Error::custom)?,
+            EventBodyV2Wire::RecoverNamespace {
+                namespace,
+                frozen_by_event,
+                new_owner,
+                new_policy,
+                recovery_policy_activation_digest,
+                curator_policy_digest,
+                incident_digest,
+            } => Self::RecoverNamespace {
+                namespace,
+                frozen_by_event,
+                new_owner,
+                new_policy,
+                recovery_policy_activation_digest,
+                curator_policy_digest,
+                incident_digest,
+            },
+        };
+        body.validate().map_err(de::Error::custom)?;
+        Ok(body)
+    }
 }
 
 impl EventBodyV2 {
@@ -67,6 +287,22 @@ impl EventBodyV2 {
             Self::RevokeNamespaceKey(revocation) => {
                 revocation.validate()?;
             }
+            Self::RecoverNamespace {
+                namespace: _,
+                frozen_by_event: _,
+                new_owner,
+                new_policy,
+                recovery_policy_activation_digest: _,
+                curator_policy_digest: _,
+                incident_digest: _,
+            } => {
+                new_policy.validate()?;
+                if new_policy.keys().iter().any(|key| key.actor() != new_owner) {
+                    return Err(StationError::InvalidEvent(
+                        "recovery new-owner policy contains a different actor",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -79,7 +315,8 @@ impl EventBodyV2 {
             Self::NamespaceClaim(_)
             | Self::NamespaceTransfer(_)
             | Self::RotateNamespaceKey(_)
-            | Self::RevokeNamespaceKey(_) => None,
+            | Self::RevokeNamespaceKey(_)
+            | Self::RecoverNamespace { .. } => None,
         }
     }
 
@@ -100,6 +337,7 @@ impl EventBodyV2 {
             Self::RevokeNamespaceKey(revocation) => {
                 ReviewSubject::Namespace(revocation.namespace.clone())
             }
+            Self::RecoverNamespace { namespace, .. } => ReviewSubject::Namespace(namespace.clone()),
         }
     }
 
@@ -135,6 +373,24 @@ impl EventBodyV2 {
                 put_text(&mut bytes, "revoke-namespace-key");
                 bytes.extend_from_slice(&revocation.canonical_bytes());
             }
+            Self::RecoverNamespace {
+                namespace,
+                frozen_by_event,
+                new_owner,
+                new_policy,
+                recovery_policy_activation_digest,
+                curator_policy_digest,
+                incident_digest,
+            } => {
+                put_text(&mut bytes, "recover-namespace");
+                put_text(&mut bytes, namespace.as_str());
+                put_digest(&mut bytes, frozen_by_event);
+                put_text(&mut bytes, new_owner.as_str());
+                bytes.extend_from_slice(&new_policy.canonical_bytes());
+                put_digest(&mut bytes, recovery_policy_activation_digest);
+                put_digest(&mut bytes, curator_policy_digest);
+                put_digest(&mut bytes, incident_digest);
+            }
         }
         bytes
     }
@@ -156,6 +412,8 @@ pub enum ReviewSubject {
     Publication(PublicationKey),
     /// A namespace authority subject.
     Namespace(Namespace),
+    /// A recovery-policy activation object.
+    RecoveryPolicyActivation(Digest),
 }
 
 impl ReviewSubject {
@@ -173,6 +431,10 @@ impl ReviewSubject {
             Self::Namespace(namespace) => {
                 put_text(&mut bytes, "namespace");
                 put_text(&mut bytes, namespace.as_str());
+            }
+            Self::RecoveryPolicyActivation(digest) => {
+                put_text(&mut bytes, "recovery-policy-activation");
+                put_digest(&mut bytes, digest);
             }
         }
         bytes
@@ -297,6 +559,9 @@ impl EventEnvelopeV2 {
             body,
             event_digest: Digest::blake3(&[0; 32]),
         };
+        for authorization in &envelope.authorizations {
+            envelope.authorization_statement(authorization).validate()?;
+        }
         envelope.event_digest = Digest::blake3(&envelope.domain_separated_bytes());
         Ok(envelope)
     }
@@ -334,6 +599,9 @@ impl EventEnvelopeV2 {
             });
         }
         validate_authorization_order(&self.authorizations)?;
+        for authorization in &self.authorizations {
+            self.authorization_statement(authorization).validate()?;
+        }
         let expected = Digest::blake3(&self.domain_separated_bytes());
         if expected != self.event_digest {
             return Err(StationError::PublicationDigestMismatch);
@@ -361,6 +629,15 @@ impl EventEnvelopeV2 {
                 sequence: self.sequence,
                 prior_event_digest: self.prior_event_digest.clone(),
                 key_id: entry.key_id.clone(),
+                recovery_policy_activation_digest: match self.body() {
+                    EventBodyV2::RecoverNamespace {
+                        recovery_policy_activation_digest,
+                        ..
+                    } if entry.role == AuthorizationRole::StationRecovery => {
+                        Some(recovery_policy_activation_digest.clone())
+                    }
+                    _ => None,
+                },
                 review_receipt_digest: None,
                 curator_policy_digest: None,
             },
@@ -373,6 +650,7 @@ impl EventEnvelopeV2 {
                 sequence: self.sequence,
                 prior_event_digest: self.prior_event_digest.clone(),
                 key_id: entry.key_id.clone(),
+                recovery_policy_activation_digest: None,
                 review_receipt_digest: Some(entry.review_receipt_digest.clone()),
                 curator_policy_digest: Some(entry.curator_policy_digest.clone()),
             },

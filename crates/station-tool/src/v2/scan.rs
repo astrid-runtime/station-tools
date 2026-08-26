@@ -5,8 +5,9 @@ use super::generate::{event_target_path, publication_target_path};
 use super::{V2ValidationConfig, invalid, protocol_error};
 use crate::ToolError;
 use astrid_station_protocol::{
-    CuratorPolicy, DetachedAuthorization, Digest, EventEnvelopeV2, PublicationRecord,
-    PublicationRecordV2, ReviewReceipt, V2TrustStore,
+    CuratorPolicy, DetachedAuthorization, Digest, EventEnvelopeV2, IncidentEvidence,
+    PublicationRecord, PublicationRecordV2, RecoveryPolicy, RecoveryPolicyActivation,
+    ReviewReceipt, V2TrustStore,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +27,10 @@ pub(super) struct V2Scan {
     pub(super) policies: BTreeMap<Digest, (String, Vec<u8>, CuratorPolicy)>,
     pub(super) receipts: BTreeMap<Digest, (String, Vec<u8>, ReviewReceipt)>,
     pub(super) publications: Vec<PublicationRecordV2>,
+    pub(super) recovery_policies: BTreeMap<Digest, (String, Vec<u8>, RecoveryPolicy)>,
+    pub(super) recovery_activations: BTreeMap<Digest, (String, Vec<u8>, RecoveryPolicyActivation)>,
+    pub(super) incidents: BTreeMap<Digest, (String, Vec<u8>, IncidentEvidence)>,
+    pub(super) current_recovery_activation: Option<Digest>,
 }
 
 impl V2Scan {
@@ -36,6 +41,10 @@ impl V2Scan {
             policies: BTreeMap::new(),
             receipts: BTreeMap::new(),
             publications: Vec::new(),
+            recovery_policies: BTreeMap::new(),
+            recovery_activations: BTreeMap::new(),
+            incidents: BTreeMap::new(),
+            current_recovery_activation: None,
         }
     }
 }
@@ -53,6 +62,12 @@ pub struct V2ValidationReport {
     pub receipt_count: usize,
     /// Number of publication records available to admission checks.
     pub publication_count: usize,
+    /// Number of recovery policies loaded.
+    pub recovery_policy_count: usize,
+    /// Number of recovery policy activations loaded.
+    pub recovery_activation_count: usize,
+    /// Number of recovery incident evidence objects loaded.
+    pub recovery_incident_count: usize,
     /// Structured failures, empty when `accepted` is true.
     pub diagnostics: Vec<String>,
 }
@@ -81,6 +96,9 @@ pub fn validate_v2_repository(
         policy_count: scan.policies.len(),
         receipt_count: scan.receipts.len(),
         publication_count: scan.publications.len(),
+        recovery_policy_count: scan.recovery_policies.len(),
+        recovery_activation_count: scan.recovery_activations.len(),
+        recovery_incident_count: scan.incidents.len(),
         diagnostics,
     })
 }
@@ -125,6 +143,9 @@ pub fn validate_v2_trees(
         policy_count: candidate_scan.policies.len(),
         receipt_count: candidate_scan.receipts.len(),
         publication_count: candidate_scan.publications.len(),
+        recovery_policy_count: candidate_scan.recovery_policies.len(),
+        recovery_activation_count: candidate_scan.recovery_activations.len(),
+        recovery_incident_count: candidate_scan.incidents.len(),
         diagnostics,
     })
 }
@@ -214,6 +235,104 @@ pub(super) fn scan_repository(
             );
             continue;
         }
+        if let Some(path_digest) = recovery_policy_digest_from_path(&file.path) {
+            let policy =
+                serde_json::from_slice::<RecoveryPolicy>(&file.bytes).map_err(|error| {
+                    invalid(&file.path, format!("recovery policy is invalid: {error}"))
+                })?;
+            if policy.digest() != path_digest {
+                return Err(invalid(
+                    &file.path,
+                    "recovery policy bytes do not match the content-addressed path",
+                ));
+            }
+            if scan
+                .recovery_policies
+                .insert(path_digest, (file.path.clone(), file.bytes.clone(), policy))
+                .is_some()
+            {
+                return Err(invalid(&file.path, "duplicate recovery policy digest"));
+            }
+            continue;
+        }
+        if let Some(path_digest) = recovery_activation_digest_from_path(&file.path) {
+            let activation = serde_json::from_slice::<RecoveryPolicyActivation>(&file.bytes)
+                .map_err(|error| {
+                    invalid(
+                        &file.path,
+                        format!("recovery activation is invalid: {error}"),
+                    )
+                })?;
+            if activation.digest() != path_digest {
+                return Err(invalid(
+                    &file.path,
+                    "recovery activation bytes do not match the content-addressed path",
+                ));
+            }
+            if scan
+                .recovery_activations
+                .insert(
+                    path_digest,
+                    (file.path.clone(), file.bytes.clone(), activation),
+                )
+                .is_some()
+            {
+                return Err(invalid(&file.path, "duplicate recovery activation digest"));
+            }
+            continue;
+        }
+        if let Some(path_digest) = incident_digest_from_path(&file.path) {
+            let evidence =
+                serde_json::from_slice::<IncidentEvidence>(&file.bytes).map_err(|error| {
+                    invalid(&file.path, format!("recovery incident is invalid: {error}"))
+                })?;
+            if evidence.station_id() != &config.station_identity.station_id {
+                return Err(invalid(
+                    &file.path,
+                    "recovery incident belongs to another Station",
+                ));
+            }
+            if evidence.digest() != path_digest {
+                return Err(invalid(
+                    &file.path,
+                    "recovery incident bytes do not match the content-addressed path",
+                ));
+            }
+            if scan
+                .incidents
+                .insert(
+                    path_digest,
+                    (file.path.clone(), file.bytes.clone(), evidence),
+                )
+                .is_some()
+            {
+                return Err(invalid(&file.path, "duplicate recovery incident digest"));
+            }
+            continue;
+        }
+        if file.path == "keys/recovery-policies/current.json" {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Pointer {
+                activation_digest: Digest,
+            }
+            let pointer = serde_json::from_slice::<Pointer>(&file.bytes).map_err(|error| {
+                invalid(
+                    &file.path,
+                    format!("recovery activation pointer is invalid: {error}"),
+                )
+            })?;
+            if pointer.activation_digest.algorithm()
+                != astrid_station_protocol::DigestAlgorithm::Blake3
+            {
+                return Err(invalid(
+                    &file.path,
+                    "recovery activation pointer must use BLAKE3",
+                ));
+            }
+            scan.current_recovery_activation = Some(pointer.activation_digest);
+            continue;
+        }
         if is_publication_path(&file.path) {
             let publication = match serde_json::from_slice::<PublicationRecordV2>(&file.bytes) {
                 Ok(publication) => publication,
@@ -282,6 +401,58 @@ pub(super) fn build_trust_store(scan: &V2Scan) -> Result<V2TrustStore, ToolError
             .insert_publication(publication.clone())
             .map_err(|error| protocol_error("publication", error))?;
     }
+    for (_, _, policy) in scan.recovery_policies.values() {
+        trust
+            .insert_recovery_policy(policy.clone())
+            .map_err(|error| protocol_error("recovery-policy", error))?;
+    }
+    let mut activations = scan
+        .recovery_activations
+        .iter()
+        .map(|(digest, (_, _, activation))| (activation.epoch(), digest, activation))
+        .collect::<Vec<_>>();
+    activations.sort_by_key(|(epoch, _, _)| *epoch);
+    for (_, digest, activation) in activations {
+        let inserted = trust
+            .insert_recovery_policy_activation(activation.clone())
+            .map_err(|error| protocol_error("recovery-policy-activation", error))?;
+        if inserted != *digest {
+            return Err(invalid(
+                "recovery-policy-activation",
+                "activation digest changed during trust materialization",
+            ));
+        }
+    }
+    if !scan.recovery_activations.is_empty() {
+        let current = scan.current_recovery_activation.as_ref().ok_or_else(|| {
+            invalid(
+                "keys/recovery-policies/current.json",
+                "recovery material requires the current activation pointer",
+            )
+        })?;
+        let latest = scan
+            .recovery_activations
+            .values()
+            .max_by_key(|(_, _, activation)| activation.epoch())
+            .map(|(_, _, activation)| activation.digest())
+            .expect("non-empty recovery activation set has a latest activation");
+        if *current != latest {
+            return Err(invalid(
+                "keys/recovery-policies/current.json",
+                "current recovery activation pointer does not name the latest activation",
+            ));
+        }
+    } else if scan.current_recovery_activation.is_some() || !scan.recovery_policies.is_empty() {
+        return Err(invalid(
+            "keys/recovery-policies/current.json",
+            "recovery policy material is incomplete without an activation chain",
+        ));
+    }
+    for (_, _, evidence) in scan.incidents.values() {
+        trust
+            .insert_incident_evidence(evidence.clone())
+            .map_err(|error| protocol_error("recovery-incident", error))?;
+    }
     // A receipt digest includes the full derived review subject, so resolve it
     // against each event body before inserting it into the authenticated store.
     for (_, _, envelope) in &scan.events {
@@ -313,6 +484,9 @@ fn is_immutable_v2_path(path: &str) -> bool {
     is_event_path(path)
         || curator_policy_digest_from_path(path).is_some()
         || receipt_digest_from_path(path).is_some()
+        || recovery_policy_digest_from_path(path).is_some()
+        || recovery_activation_digest_from_path(path).is_some()
+        || incident_digest_from_path(path).is_some()
         || is_publication_path(path)
 }
 
@@ -337,6 +511,30 @@ fn receipt_digest_from_path(path: &str) -> Option<Digest> {
     parse_hex_digest(parts.last().copied().unwrap_or_default())
 }
 
+fn recovery_policy_digest_from_path(path: &str) -> Option<Digest> {
+    digest_from_three_part_path(path, "recovery-policies")
+}
+
+fn recovery_activation_digest_from_path(path: &str) -> Option<Digest> {
+    digest_from_three_part_path(path, "recovery-policy-activations")
+}
+
+fn digest_from_three_part_path(path: &str, leaf: &str) -> Option<Digest> {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if parts.len() != 3 || parts[0] != "keys" || parts[1] != leaf {
+        return None;
+    }
+    parse_hex_digest(parts[2])
+}
+
+fn incident_digest_from_path(path: &str) -> Option<Digest> {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if parts.len() != 2 || parts[0] != "recovery-incidents" {
+        return None;
+    }
+    parse_hex_digest(parts[1])
+}
+
 fn parse_hex_digest(value: &str) -> Option<Digest> {
     let hex = value.strip_suffix(".json")?;
     if hex.len() != 64
@@ -355,6 +553,27 @@ fn is_publication_path(path: &str) -> bool {
 }
 
 fn reject_alias_path(path: &str) -> Result<(), ToolError> {
+    let lowercase = path.to_ascii_lowercase();
+    if (lowercase.starts_with("keys/recovery-policies/")
+        || lowercase.starts_with("keys/recovery-policy-activations/")
+        || lowercase.starts_with("recovery-incidents/"))
+        && lowercase != path
+    {
+        return Err(invalid(
+            path,
+            "non-canonical Station target path; recovery targets require lowercase canonical spelling",
+        ));
+    }
+    let alias_root = lowercase.starts_with("recovery-policies/")
+        || lowercase.starts_with("recovery-policy-activations/")
+        || lowercase.starts_with("incidents/")
+        || lowercase.starts_with("keys/recovery-incidents/");
+    if alias_root {
+        return Err(invalid(
+            path,
+            "non-canonical Station target path; use keys/recovery-policies/, keys/recovery-policy-activations/, or recovery-incidents/",
+        ));
+    }
     let parts = path.split('/').collect::<Vec<_>>();
     let publication_root_alias = parts.len() >= 2
         && parts.first().is_some_and(|root| {
@@ -379,7 +598,14 @@ fn reject_alias_path(path: &str) -> Result<(), ToolError> {
         || (parts.first() == Some(&"review-receipts") && parts.len() == 2)
         || (parts.first() == Some(&"keys")
             && parts.get(1) == Some(&"curator-policies")
-            && parts.len() == 3);
+            && parts.len() == 3)
+        || (parts.first() == Some(&"keys")
+            && matches!(
+                parts.get(1).copied(),
+                Some("recovery-policies" | "recovery-policy-activations")
+            )
+            && parts.len() == 3)
+        || (parts.first() == Some(&"recovery-incidents") && parts.len() == 2);
     if reserved_alias || malformed_canonical {
         let canonical = if parts.first() == Some(&"keys") {
             "keys/curator-policies/<blake3-hex>.json"
@@ -393,6 +619,10 @@ fn reject_alias_path(path: &str) -> Result<(), ToolError> {
             && !is_event_path(path)
             && !is_publication_path(path)
             && path != "keys/curator-policies/current.json"
+            && path != "keys/recovery-policies/current.json"
+            && recovery_policy_digest_from_path(path).is_none()
+            && recovery_activation_digest_from_path(path).is_none()
+            && incident_digest_from_path(path).is_none()
         {
             return Err(invalid(
                 path,

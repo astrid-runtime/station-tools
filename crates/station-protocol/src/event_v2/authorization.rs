@@ -15,6 +15,8 @@ pub enum AuthorizationRole {
     Owner,
     /// Incoming namespace owner proving self-possession.
     IncomingOwner,
+    /// Distinct actor approval from the currently activated recovery policy.
+    StationRecovery,
     /// Station curator review authority.
     StationCurator,
 }
@@ -24,7 +26,8 @@ impl AuthorizationRole {
         match self {
             Self::Owner => 0,
             Self::IncomingOwner => 1,
-            Self::StationCurator => 2,
+            Self::StationRecovery => 2,
+            Self::StationCurator => 3,
         }
     }
 }
@@ -291,6 +294,7 @@ impl DetachedAuthorization {
                     match entry.role {
                         AuthorizationRole::Owner => "owner",
                         AuthorizationRole::IncomingOwner => "incoming-owner",
+                        AuthorizationRole::StationRecovery => "station-recovery",
                         AuthorizationRole::StationCurator => "station-curator",
                     },
                 );
@@ -320,7 +324,7 @@ impl DetachedAuthorization {
 /// and every envelope projection is rebuilt from its sealed fields before
 /// verification. Public fields preserve serde/wire inspection without making
 /// the envelope itself mutable.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationStatement {
     /// Station identifier.
@@ -339,13 +343,92 @@ pub struct AuthorizationStatement {
     pub prior_event_digest: Option<Digest>,
     /// Derived key id.
     pub key_id: Digest,
+    /// Required only for station-recovery actor signatures.
+    pub recovery_policy_activation_digest: Option<Digest>,
     /// Required only for curator reviews.
     pub review_receipt_digest: Option<Digest>,
     /// Required only for curator reviews.
     pub curator_policy_digest: Option<Digest>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizationStatementWire {
+    station_id: StationId,
+    event_schema: String,
+    body_digest: Digest,
+    actor: ActorId,
+    role: AuthorizationRole,
+    sequence: u64,
+    prior_event_digest: Option<Digest>,
+    key_id: Digest,
+    recovery_policy_activation_digest: Option<Digest>,
+    review_receipt_digest: Option<Digest>,
+    curator_policy_digest: Option<Digest>,
+}
+
+impl<'de> Deserialize<'de> for AuthorizationStatement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = AuthorizationStatementWire::deserialize(deserializer)?;
+        let statement = Self {
+            station_id: wire.station_id,
+            event_schema: wire.event_schema,
+            body_digest: wire.body_digest,
+            actor: wire.actor,
+            role: wire.role,
+            sequence: wire.sequence,
+            prior_event_digest: wire.prior_event_digest,
+            key_id: wire.key_id,
+            recovery_policy_activation_digest: wire.recovery_policy_activation_digest,
+            review_receipt_digest: wire.review_receipt_digest,
+            curator_policy_digest: wire.curator_policy_digest,
+        };
+        statement.validate().map_err(de::Error::custom)?;
+        Ok(statement)
+    }
+}
+
 impl AuthorizationStatement {
+    /// Validates role-specific optional fields.
+    pub fn validate(&self) -> StationResult<()> {
+        match self.role {
+            AuthorizationRole::Owner | AuthorizationRole::IncomingOwner => {
+                if self.recovery_policy_activation_digest.is_some()
+                    || self.review_receipt_digest.is_some()
+                    || self.curator_policy_digest.is_some()
+                {
+                    return Err(StationError::InvalidEvent(
+                        "owner authorization statement contains role-specific fields",
+                    ));
+                }
+            }
+            AuthorizationRole::StationRecovery => {
+                if self.recovery_policy_activation_digest.is_none()
+                    || self.review_receipt_digest.is_some()
+                    || self.curator_policy_digest.is_some()
+                {
+                    return Err(StationError::InvalidEvent(
+                        "recovery authorization statement has invalid bindings",
+                    ));
+                }
+            }
+            AuthorizationRole::StationCurator => {
+                if self.recovery_policy_activation_digest.is_some()
+                    || self.review_receipt_digest.is_none()
+                    || self.curator_policy_digest.is_none()
+                {
+                    return Err(StationError::InvalidEvent(
+                        "curator authorization statement has invalid bindings",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns canonical statement bytes without the domain separator.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -363,6 +446,10 @@ impl AuthorizationStatement {
             None => bytes.push(0),
         }
         put_digest(&mut bytes, &self.key_id);
+        if let Some(digest) = &self.recovery_policy_activation_digest {
+            bytes.push(1);
+            put_digest(&mut bytes, digest);
+        }
         match &self.review_receipt_digest {
             Some(digest) => {
                 bytes.push(1);

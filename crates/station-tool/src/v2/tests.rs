@@ -6,11 +6,12 @@ use astrid_station_protocol::{
     CapsuleTransportDigests, ComponentClaimsV2, Coordinate, CuratorPolicy, CuratorReview,
     DependencyClaims, DetachedAuthorization, Digest, DigestAlgorithm, EmbeddedPackageIdentity,
     EventAuthorization, EventBody, EventBodyV2, EventEnvelope, EventEnvelopeV2, GitObjectId,
-    IpcProjectionV2, KeyDescriptor, KeyPolicy, MirrorUrl, Namespace, NamespaceClaimV2,
-    PUBLICATION_SCHEMA_V2, PackageClaimsV2, PublicationKey, PublicationRecord, PublicationRecordV2,
-    PublicationRecordV2Input, PublisherIdentity, ReviewDecision, ReviewReceipt,
-    RuntimeRequirements, SchemaVersion, SourceProvenance, StationEvent, StationIdentity,
-    StationV2Ledger, TrustRootFingerprint, V2TrustStore, WitFileClaims,
+    IncidentEvidence, IpcProjectionV2, KeyDescriptor, KeyPolicy, MirrorUrl, Namespace,
+    NamespaceClaimV2, PUBLICATION_SCHEMA_V2, PackageClaimsV2, PublicationKey, PublicationRecord,
+    PublicationRecordV2, PublicationRecordV2Input, PublisherIdentity, RecoveryPolicy,
+    RecoveryPolicyActivation, ReviewDecision, ReviewReceipt, RuntimeRequirements, SchemaVersion,
+    SourceProvenance, StationEvent, StationIdentity, StationV2Ledger, TrustRootFingerprint,
+    V2TrustStore, WitFileClaims,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -416,6 +417,118 @@ fn generated_targets_include_event_policy_and_receipt() {
         fs::read(output.join("v1").join(&publication_path)).unwrap(),
         serde_json::to_vec(&publication).unwrap()
     );
+}
+
+#[test]
+fn recovery_targets_are_canonical_validated_and_generated() {
+    let identity = station();
+    let policy = RecoveryPolicy::from_u64(vec![key("recovery", 17)], 1).unwrap();
+    let activation = RecoveryPolicyActivation::new(0, None, policy.digest()).unwrap();
+    let incident = IncidentEvidence::new(
+        identity.station_id.clone(),
+        Namespace::new("demo").unwrap(),
+        Digest::blake3(b"frozen-event"),
+        "operator-reviewed recovery incident",
+    )
+    .unwrap();
+    let root = TempDir::new().unwrap();
+    let policy_path = recovery_policy_target_path(&policy);
+    let activation_path = recovery_activation_target_path(&activation);
+    let incident_path = recovery_incident_target_path(&incident);
+    write_file(root.path(), &policy_path, &policy);
+    write_file(root.path(), &activation_path, &activation);
+    write_file(root.path(), &incident_path, &incident);
+    write_file(
+        root.path(),
+        "keys/recovery-policies/current.json",
+        &serde_json::json!({ "activation_digest": activation.digest() }),
+    );
+
+    let output_parent = TempDir::new().unwrap();
+    let output = output_parent.path().join("pages");
+    let report =
+        generate_v2_pages(root.path(), &output, &V2ValidationConfig::new(identity)).unwrap();
+    assert_eq!(report.recovery_policy_count, 1);
+    assert_eq!(report.recovery_activation_count, 1);
+    assert_eq!(report.recovery_incident_count, 1);
+    let validation =
+        validate_v2_repository(root.path(), &V2ValidationConfig::new(station())).unwrap();
+    assert_eq!(validation.recovery_policy_count, 1);
+    assert_eq!(validation.recovery_activation_count, 1);
+    assert_eq!(validation.recovery_incident_count, 1);
+    let targets: Value =
+        serde_json::from_slice(&fs::read(output.join("_tuf-input/targets.json")).unwrap()).unwrap();
+    let map = targets["targets"].as_object().unwrap();
+    for path in [
+        policy_path,
+        activation_path,
+        incident_path,
+        "keys/recovery-policies/current.json".to_owned(),
+    ] {
+        assert!(map.contains_key(&path), "missing generated target {path}");
+    }
+}
+
+#[test]
+fn recovery_pointer_and_aliases_fail_closed() {
+    let identity = station();
+    let policy = RecoveryPolicy::from_u64(vec![key("recovery", 18)], 1).unwrap();
+    let activation = RecoveryPolicyActivation::new(0, None, policy.digest()).unwrap();
+    let root = TempDir::new().unwrap();
+    write_file(root.path(), &recovery_policy_target_path(&policy), &policy);
+    write_file(
+        root.path(),
+        &recovery_activation_target_path(&activation),
+        &activation,
+    );
+    write_file(
+        root.path(),
+        "keys/recovery-policies/current.json",
+        &serde_json::json!({ "activation_digest": Digest::blake3(b"wrong") }),
+    );
+    let error = validate_v2_repository(root.path(), &V2ValidationConfig::new(identity.clone()))
+        .unwrap_err();
+    assert!(error.to_string().contains("does not name the latest"));
+
+    let alias = TempDir::new().unwrap();
+    let uppercase = recovery_policy_target_path(&policy).to_ascii_uppercase();
+    write_file(alias.path(), &uppercase, &policy);
+    let error =
+        validate_v2_repository(alias.path(), &V2ValidationConfig::new(identity)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("non-canonical Station target path")
+    );
+
+    let alias = TempDir::new().unwrap();
+    write_file(
+        alias.path(),
+        &format!("recovery-policies/{}.json", policy.digest().hex()),
+        &policy,
+    );
+    let error =
+        validate_v2_repository(alias.path(), &V2ValidationConfig::new(station())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("non-canonical Station target path")
+    );
+}
+
+#[test]
+fn recovery_substituted_object_bytes_are_rejected() {
+    let expected = RecoveryPolicy::from_u64(vec![key("expected", 19)], 1).unwrap();
+    let substituted = RecoveryPolicy::from_u64(vec![key("substituted", 20)], 1).unwrap();
+    let root = TempDir::new().unwrap();
+    write_file(
+        root.path(),
+        &recovery_policy_target_path(&expected),
+        &substituted,
+    );
+    let error =
+        validate_v2_repository(root.path(), &V2ValidationConfig::new(station())).unwrap_err();
+    assert!(error.to_string().contains("content-addressed path"));
 }
 
 #[test]

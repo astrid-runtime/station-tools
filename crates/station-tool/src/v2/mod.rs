@@ -19,7 +19,8 @@ pub use admit::{
 };
 pub use generate::{
     V2GenerationReport, curator_policy_target_path, event_target_path, generate_v2,
-    generate_v2_pages, publication_target_path, review_receipt_target_path,
+    generate_v2_pages, publication_target_path, recovery_activation_target_path,
+    recovery_incident_target_path, recovery_policy_target_path, review_receipt_target_path,
 };
 pub use scan::{V2ValidationReport, validate_v2_repository, validate_v2_trees};
 

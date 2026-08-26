@@ -4,7 +4,10 @@ use super::admit::replay_scan;
 use super::scan::{build_trust_store, scan_repository, validate_relative};
 use super::{V2ValidationConfig, invalid};
 use crate::ToolError;
-use astrid_station_protocol::{CuratorPolicy, Digest, EventEnvelopeV2, PublicationRecordV2};
+use astrid_station_protocol::{
+    CuratorPolicy, Digest, EventEnvelopeV2, IncidentEvidence, PublicationRecordV2, RecoveryPolicy,
+    RecoveryPolicyActivation,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -45,6 +48,24 @@ pub fn review_receipt_target_path(receipt_digest: &Digest) -> Result<String, Too
     Ok(format!("review-receipts/{}.json", receipt_digest.hex()))
 }
 
+/// Canonical immutable recovery-policy target path.
+pub fn recovery_policy_target_path(policy: &RecoveryPolicy) -> String {
+    format!("keys/recovery-policies/{}.json", policy.digest().hex())
+}
+
+/// Canonical immutable recovery-policy activation target path.
+pub fn recovery_activation_target_path(activation: &RecoveryPolicyActivation) -> String {
+    format!(
+        "keys/recovery-policy-activations/{}.json",
+        activation.digest().hex()
+    )
+}
+
+/// Canonical immutable recovery-incident target path.
+pub fn recovery_incident_target_path(evidence: &IncidentEvidence) -> String {
+    format!("recovery-incidents/{}.json", evidence.digest().hex())
+}
+
 /// Result of deterministic v2 target generation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct V2GenerationReport {
@@ -62,6 +83,12 @@ pub struct V2GenerationReport {
     pub receipt_count: usize,
     /// Number of station-v2 publication targets emitted.
     pub publication_count: usize,
+    /// Number of immutable recovery-policy targets emitted.
+    pub recovery_policy_count: usize,
+    /// Number of append-only recovery activation targets emitted.
+    pub recovery_activation_count: usize,
+    /// Number of recovery incident targets emitted.
+    pub recovery_incident_count: usize,
     /// Event-v2 output is still unsigned until the TUF signer runs.
     pub deployment_ready: bool,
 }
@@ -92,6 +119,9 @@ pub fn generate_v2_pages(
     let mut policy_count = 0;
     let mut receipt_count = 0;
     let mut publication_count = 0;
+    let mut recovery_policy_count = 0;
+    let mut recovery_activation_count = 0;
+    let mut recovery_incident_count = 0;
 
     for (path, bytes, _) in &scan.events {
         emit_target(stage, &mut targets, path, bytes)?;
@@ -130,10 +160,45 @@ pub fn generate_v2_pages(
         emit_target(stage, &mut targets, &target, &file.bytes)?;
         publication_count += 1;
     }
+    for (path, bytes, policy) in scan.recovery_policies.values() {
+        let target = recovery_policy_target_path(policy);
+        if path != &target {
+            return Err(invalid(
+                path,
+                format!("recovery policy target must be `{target}`"),
+            ));
+        }
+        emit_target(stage, &mut targets, &target, bytes)?;
+        recovery_policy_count += 1;
+    }
+    for (path, bytes, activation) in scan.recovery_activations.values() {
+        let target = recovery_activation_target_path(activation);
+        if path != &target {
+            return Err(invalid(
+                path,
+                format!("recovery activation target must be `{target}`"),
+            ));
+        }
+        emit_target(stage, &mut targets, &target, bytes)?;
+        recovery_activation_count += 1;
+    }
+    for (path, bytes, evidence) in scan.incidents.values() {
+        let target = recovery_incident_target_path(evidence);
+        if path != &target {
+            return Err(invalid(
+                path,
+                format!("recovery incident target must be `{target}`"),
+            ));
+        }
+        emit_target(stage, &mut targets, &target, bytes)?;
+        recovery_incident_count += 1;
+    }
     // Preserve the optional current curator-policy pointer as a separate
     // target. It never substitutes for the immutable historical objects.
     for (path, file) in &scan.files {
-        if path == "keys/curator-policies/current.json" {
+        if path == "keys/curator-policies/current.json"
+            || path == "keys/recovery-policies/current.json"
+        {
             emit_target(stage, &mut targets, path, &file.bytes)?;
         }
     }
@@ -179,6 +244,9 @@ pub fn generate_v2_pages(
         policy_count,
         receipt_count,
         publication_count,
+        recovery_policy_count,
+        recovery_activation_count,
+        recovery_incident_count,
         deployment_ready: false,
     })
 }

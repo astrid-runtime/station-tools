@@ -19,6 +19,13 @@ pub const AUTH_DOMAIN: &[u8] = b"astrid:station:event-auth:v1\0";
 pub const KEY_ID_DOMAIN: &[u8] = b"astrid:station:key-id:v1\0";
 /// Domain separator for curator policy digests.
 pub const CURATOR_POLICY_DOMAIN: &[u8] = b"astrid:station:curator-policy:v1\0";
+/// Domain separator for station recovery policy digests.
+pub const RECOVERY_POLICY_DOMAIN: &[u8] = b"astrid:station:recovery-policy:v1\0";
+/// Domain separator for station recovery-policy activation digests.
+pub const RECOVERY_POLICY_ACTIVATION_DOMAIN: &[u8] =
+    b"astrid:station:recovery-policy-activation:v1\0";
+/// Domain separator for incident-evidence digests.
+pub const INCIDENT_EVIDENCE_DOMAIN: &[u8] = b"astrid:station:incident-evidence:v1\0";
 /// Domain separator for review-receipt digests.
 pub const REVIEW_DOMAIN: &[u8] = b"astrid:station:review-receipt:v1\0";
 

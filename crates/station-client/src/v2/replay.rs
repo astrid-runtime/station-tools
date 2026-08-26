@@ -1,3 +1,4 @@
+use super::recovery;
 use super::trust::ReplayDependencies;
 use crate::{
     IdentityShardEntry, ResolvedPublication, ShardStatus, StationClient, prove_record,
@@ -20,8 +21,6 @@ pub const CURATOR_POLICY_TARGET_PREFIX: &str = "keys/curator-policies/";
 pub const RECORD_TARGET_PREFIX: &str = "records/";
 /// Canonical prefix for immutable review-receipt targets.
 pub const REVIEW_RECEIPT_TARGET_PREFIX: &str = "review-receipts/";
-
-const REVIEW_RECEIPT_TARGET_PREFIXES: &[&str] = &[REVIEW_RECEIPT_TARGET_PREFIX];
 
 pub(crate) fn publication_target_path(key: &PublicationKey) -> String {
     format!(
@@ -386,6 +385,9 @@ pub enum Error {
         /// Status derived from authenticated events.
         derived: String,
     },
+    /// Recovery trust objects or canonical target paths failed validation.
+    #[error("Station recovery replay failed: {0}")]
+    Recovery(#[source] recovery::Error),
 }
 
 #[derive(Clone, Debug)]
@@ -404,11 +406,23 @@ pub(crate) async fn replay_verified(
 ) -> Result<EventReplay, Error> {
     let mut budget = TargetBudget::new(verified, client.config.limits.max_target_set_bytes)
         .map_err(map_budget_error)?;
+    let target_paths = recovery::validate_target_paths(verified).map_err(Error::Recovery)?;
     let envelopes = read_event_chain(verified, &mut budget).await?;
     let (entries, records, publications) =
         load_shards_and_records(client, verified, &mut budget).await?;
     let mut trust = publications;
-    load_curator_trust(verified, &envelopes, &mut trust, &mut budget).await?;
+    let current_curator_policy =
+        load_curator_trust(verified, &envelopes, &mut trust, &mut budget, &target_paths).await?;
+    recovery::load_recovery_trust(
+        verified,
+        &envelopes,
+        &mut trust,
+        &mut budget,
+        &target_paths,
+        current_curator_policy.as_ref(),
+    )
+    .await
+    .map_err(Error::Recovery)?;
     budget.finish().map_err(map_budget_error)?;
 
     let dependencies = ReplayDependencies::new(verifier, &trust, &trust);
@@ -630,7 +644,12 @@ async fn load_curator_trust(
     envelopes: &[EventEnvelopeV2],
     trust: &mut V2TrustStore,
     budget: &mut TargetBudget,
-) -> Result<(), Error> {
+    target_paths: &recovery::TargetPaths,
+) -> Result<Option<Digest>, Error> {
+    let current_curator_policy =
+        recovery::load_current_curator_pointer(verified, budget, target_paths)
+            .await
+            .map_err(Error::Recovery)?;
     let mut policy_digests = BTreeSet::new();
     let mut receipts = BTreeMap::<Digest, Vec<EventBodyV2>>::new();
     for envelope in envelopes {
@@ -646,6 +665,10 @@ async fn load_curator_trust(
             }
         }
     }
+    if let Some(digest) = &current_curator_policy {
+        policy_digests.insert(digest.clone());
+    }
+    let mut policies = BTreeMap::<Digest, CuratorPolicy>::new();
     for digest in policy_digests {
         let (target, bytes) =
             read_digest_target(verified, budget, CURATOR_POLICY_TARGET_PREFIX, &digest)
@@ -664,8 +687,24 @@ async fn load_curator_trust(
                 digest: digest.to_string(),
             });
         }
+        policies.insert(digest, policy);
+    }
+    for policy in policies.values() {
         trust
-            .insert_curator_policy(policy)
+            .insert_curator_policy(policy.clone())
+            .map_err(Error::Protocol)?;
+    }
+    if let Some(digest) = &current_curator_policy {
+        let policy = policies
+            .get(digest)
+            .ok_or_else(|| Error::CuratorPolicyMissing {
+                digest: digest.to_string(),
+            })?;
+        // V2TrustStore exposes the current pointer through insertion order. Reinsert the
+        // authenticated pointer target last so historical policies remain available while
+        // recovery events can prove they use the current curator policy.
+        trust
+            .insert_curator_policy(policy.clone())
             .map_err(Error::Protocol)?;
     }
     for (digest, bodies) in receipts {
@@ -703,7 +742,7 @@ async fn load_curator_trust(
             )
             .map_err(Error::Protocol)?;
     }
-    Ok(())
+    Ok(current_curator_policy)
 }
 
 async fn read_digest_target(
@@ -741,21 +780,29 @@ async fn read_receipt_target(
     budget: &mut TargetBudget,
     digest: &Digest,
 ) -> Result<Option<(String, Vec<u8>)>, Error> {
-    let mut present = Vec::new();
-    for prefix in REVIEW_RECEIPT_TARGET_PREFIXES {
-        let candidate = format!("{prefix}{}.json", digest.hex());
-        if target_exists(verified, &candidate) {
-            present.push(candidate);
-        }
-    }
-    if present.len() > 1 {
+    let canonical = format!("{REVIEW_RECEIPT_TARGET_PREFIX}{}.json", digest.hex());
+    let aliases = [
+        format!(
+            "{REVIEW_RECEIPT_TARGET_PREFIX}{}.json",
+            digest.hex().to_ascii_uppercase()
+        ),
+        format!("{REVIEW_RECEIPT_TARGET_PREFIX}{digest}.json"),
+        format!("receipts/{}.json", digest.hex()),
+        format!("reviews/{}.json", digest.hex()),
+        format!("keys/review-receipts/{}.json", digest.hex()),
+    ];
+    if aliases
+        .iter()
+        .any(|candidate| candidate != &canonical && target_exists(verified, candidate))
+    {
         return Err(Error::ReviewReceiptAmbiguous {
             digest: digest.to_string(),
         });
     }
-    let Some(target) = present.into_iter().next() else {
+    if !target_exists(verified, &canonical) {
         return Ok(None);
-    };
+    }
+    let target = canonical;
     let bytes = read_target(verified, budget, &target).await?;
     Ok(Some((target, bytes)))
 }
@@ -842,7 +889,8 @@ fn validate_admissions_and_index(
             EventBodyV2::NamespaceClaim(_)
             | EventBodyV2::NamespaceTransfer(_)
             | EventBodyV2::RotateNamespaceKey(_)
-            | EventBodyV2::RevokeNamespaceKey(_) => {}
+            | EventBodyV2::RevokeNamespaceKey(_)
+            | EventBodyV2::RecoverNamespace { .. } => {}
         }
     }
     for (key, entry) in entries {
