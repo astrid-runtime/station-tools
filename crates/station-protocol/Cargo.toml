@@ -10,6 +10,7 @@ description = "Immutable, content-addressed Astrid Station protocol types"
 
 [dependencies]
 blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

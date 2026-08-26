@@ -37,6 +37,9 @@ use tough::schema::{RoleType, Root, Signed, Target};
 use tough::{FilesystemTransport, TargetName};
 use url::Url;
 
+/// Authenticated event-v2 admission and read-plane generation.
+pub mod v2;
+
 /// Maximum accepted metadata input file size.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum accepted content-addressed capsule object size.

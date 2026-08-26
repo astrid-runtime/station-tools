@@ -22,9 +22,9 @@ tough = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
+ed25519-dalek = { workspace = true }
 
 [dev-dependencies]
-ed25519-dalek = { workspace = true }
 olpc-cjson = "0.1.4"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread", "test-util"] }

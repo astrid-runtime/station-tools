@@ -11,11 +11,14 @@
 mod model;
 mod network;
 mod storage;
+mod v2;
+
+#[cfg(test)]
+mod failclosed;
 
 use astrid_station_protocol::StationError;
 use astrid_station_tool::{
-    CuratorReviewVerifier, SignConfig, ValidationConfig, ValidationOutcome, generate_pages,
-    sign_pages, validate_trees,
+    SignConfig, ValidationOutcome, generate_pages, sign_pages, validate_trees,
 };
 use clap::{Args, Parser, Subcommand};
 use std::fs::{self, File};
@@ -769,7 +772,8 @@ async fn run_resolve(
     if let Some(path) = args.write_lock.as_deref() {
         network::write_lock(path, &resolved.lock)?;
     }
-    let value = serde_json::json!({ "source": resolved.source.id, "station": resolved.identity, "coordinate": resolved.publication.record.coordinate(), "version": resolved.publication.record.version(), "publication": resolved.publication.record, "publication_digest": resolved.lock.publication_digest(), "lock": resolved.lock, "artifact_locations": resolved.publication.artifact_locations, "offline": resolved.offline_expiry_allowed, "cached_metadata_expiry_allowed": resolved.offline_expiry_allowed });
+    let publication_key = resolved.publication.record.key();
+    let value = serde_json::json!({ "source": resolved.source.id, "station": resolved.identity, "coordinate": publication_key.coordinate, "version": publication_key.version, "publication": resolved.publication.record, "publication_digest": resolved.lock.publication_digest(), "lock": resolved.lock, "artifact_locations": resolved.publication.artifact_locations, "offline": resolved.offline_expiry_allowed, "cached_metadata_expiry_allowed": resolved.offline_expiry_allowed });
     if cli.json {
         println!(
             "{}",
@@ -829,16 +833,11 @@ async fn run_fetch(
         )
         .await?
     };
-    let output = network::fetch_artifact(
-        &resolved.publication.record,
-        &resolved.publication.artifact_locations,
-        &args.output,
-    )
-    .await?;
+    let output = network::fetch_artifact(&resolved.publication.record, &args.output).await?;
     if let Some(path) = args.write_lock.as_deref() {
         network::write_lock(path, &resolved.lock)?;
     }
-    let value = serde_json::json!({ "source": resolved.source.id, "version": resolved.publication.record.version(), "publication_digest": resolved.lock.publication_digest(), "output": output, "size": resolved.publication.record.artifact().size() });
+    let value = serde_json::json!({ "source": resolved.source.id, "version": resolved.publication.record.key().version, "publication_digest": resolved.lock.publication_digest(), "output": output, "size": resolved.publication.record.artifact().size });
     if cli.json {
         println!(
             "{}",
@@ -894,7 +893,15 @@ async fn run_install(
         )
         .await?
     };
-    let state = paths.source_state(&resolved.source.id).join("handoff");
+    let state = paths
+        .source_state(&resolved.source.id)
+        .join(v2::PRIVATE_HANDOFF_DIR);
+    if !v2::is_private_station_stage(&state) {
+        return Err(CliError::InvalidInput {
+            field: "install-stage",
+            message: "Station fetch must stage privately, not into Astrid CAS".to_owned(),
+        });
+    }
     model::reject_existing_symlink_ancestors(&state, "Station handoff")?;
     std::fs::create_dir_all(&state).map_err(|source| CliError::Io {
         path: state.clone(),
@@ -905,12 +912,7 @@ async fn run_install(
         "{}.capsule",
         resolved.lock.publication_digest().hex()
     ));
-    let path = network::fetch_artifact(
-        &resolved.publication.record,
-        &resolved.publication.artifact_locations,
-        &path,
-    )
-    .await?;
+    let path = network::fetch_artifact(&resolved.publication.record, &path).await?;
     if cli.json {
         println!(
             "{}",
@@ -1596,19 +1598,7 @@ fn reject_event_symlinks(path: &Path) -> Result<(), CliError> {
 }
 
 fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, CliError> {
-    let config = |station_id: String,
-                  policy: Option<String>|
-     -> Result<ValidationConfig, CliError> {
-        let config = ValidationConfig::default().with_station_id(station_id);
-        match policy.as_deref() {
-            None => Ok(config),
-            Some("curator-review") => Ok(config.with_authorization_verifier(CuratorReviewVerifier)),
-            Some(other) => Err(CliError::InvalidInput {
-                field: "event-authorization",
-                message: format!("unsupported policy {other:?}; use curator-review"),
-            }),
-        }
-    };
+    let config = v2::repository_authorization_config;
     match command {
         RepositoryCommand::Validate {
             base,
