@@ -1,7 +1,9 @@
 use super::*;
+use astrid_station_protocol::StationIdentity;
 use astrid_station_protocol::{
-    BuildProvenance, CapabilityClaims, DependencyClaims, DigestAlgorithm, EmbeddedPackageIdentity,
-    GitObjectId, MirrorUrl, PublisherIdentity, RuntimeRequirements, SourceProvenance, StationId,
+    ActorId, BuildProvenance, CapabilityClaims, DependencyClaims, DigestAlgorithm,
+    EmbeddedPackageIdentity, GitObjectId, MirrorUrl, PublicationRecord, PublisherIdentity,
+    RuntimeRequirements, SourceProvenance, StationId,
 };
 use astrid_station_tuf::{
     MemoryTransport, TrustConfig, root_fingerprint_from_bytes, sparse_object_path,
@@ -146,7 +148,6 @@ struct Fixture {
     record: PublicationRecord,
     transport: MemoryTransport,
     base: Url,
-    object_url: Url,
 }
 
 #[allow(
@@ -204,7 +205,6 @@ fn fixture(status: &str, record_station_id: &str) -> Fixture {
     }
     target_bytes.insert(object_path.clone(), object_bytes);
     let mut target_meta = serde_json::Map::new();
-    let mut object_url = None;
     for (path, bytes) in &target_bytes {
         let sha = hex::encode(sha2::Sha256::digest(bytes));
         target_meta.insert(
@@ -216,9 +216,6 @@ fn fixture(status: &str, record_station_id: &str) -> Fixture {
         );
         let url = base.join(&format!("{sha}.{path}")).unwrap();
         transport.insert(&url, bytes.clone());
-        if path == &object_path {
-            object_url = Some(url);
-        }
     }
     let targets = signed(
         &json!({
@@ -278,43 +275,6 @@ fn fixture(status: &str, record_station_id: &str) -> Fixture {
         record,
         transport,
         base,
-        object_url: object_url.unwrap(),
-    }
-}
-
-fn rotated_fixture(status: &str, record_station_id: &str, final_root_version: u64) -> Fixture {
-    assert!(final_root_version >= 1);
-    let fixture = fixture(status, record_station_id);
-    let key = SigningKey::from_bytes(&[17; 32]);
-    for version in 2..=final_root_version {
-        fixture
-            .transport
-            .insert_path(
-                &fixture.base,
-                &format!("{version}.root.json"),
-                root_version(&key, version),
-            )
-            .unwrap();
-    }
-    fixture
-}
-
-#[derive(Clone, Debug)]
-struct DropObjectTransport {
-    inner: MemoryTransport,
-    blocked: Url,
-}
-
-#[tough::async_trait]
-impl tough::Transport for DropObjectTransport {
-    async fn fetch(&self, url: Url) -> Result<tough::TransportStream, tough::TransportError> {
-        if url == self.blocked {
-            return Err(tough::TransportError::new(
-                tough::TransportErrorKind::FileNotFound,
-                url,
-            ));
-        }
-        self.inner.fetch(url).await
     }
 }
 
@@ -368,32 +328,26 @@ fn shard_parser_rejects_object_mismatch() {
 }
 
 #[tokio::test]
-async fn resolves_one_source_and_proves_record_bindings() {
+async fn ordinary_resolve_rejects_repository_without_authenticated_events() {
     let dir = tempdir().unwrap();
     let fixture = fixture("active", "astrid");
     let client = StationClient::new(client_config(&fixture, dir.path()));
     let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    let resolved = client
+    let result = client
         .resolve(
             fixture.transport.clone(),
             &coordinate,
             &VersionReq::parse("^1").unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(
-        resolved.record.publication_digest(),
-        fixture.record.publication_digest()
-    );
-    assert_eq!(
-        resolved.artifact_locations,
-        fixture.record.artifact().locations()
-    );
-    assert!(resolved.state.active_for_new_resolution());
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::EventReplay(v2::Error::EventsMissing))
+    ));
 }
 
 #[tokio::test]
-async fn wrong_station_record_is_rejected_without_fallback() {
+async fn ordinary_resolve_does_not_fallback_to_legacy_shard_authority() {
     let dir = tempdir().unwrap();
     let fixture = fixture("active", "aos");
     let client = StationClient::new(client_config(&fixture, dir.path()));
@@ -406,199 +360,38 @@ async fn wrong_station_record_is_rejected_without_fallback() {
                 &VersionReq::parse("*").unwrap()
             )
             .await,
-        Err(Error::RecordIdentityMismatch { .. })
+        Err(Error::EventReplay(v2::Error::EventsMissing))
     ));
 }
 
 #[tokio::test]
-async fn missing_object_is_distinguished_from_shard_parse() {
+async fn exact_resolve_rejects_repository_without_authenticated_events() {
     let dir = tempdir().unwrap();
     let fixture = fixture("active", "astrid");
     let client = StationClient::new(client_config(&fixture, dir.path()));
     let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    let transport = DropObjectTransport {
-        inner: fixture.transport,
-        blocked: fixture.object_url,
-    };
+    let version: CanonicalSemVer = "1.0.0".parse().unwrap();
     let result = client
-        .resolve(transport, &coordinate, &VersionReq::STAR)
-        .await;
-    assert!(matches!(result, Err(Error::MissingObject { .. })));
-}
-
-#[tokio::test]
-async fn yanked_lock_remains_usable_but_revoked_lock_fails() {
-    let dir = tempdir().unwrap();
-    let yanked = fixture("yanked", "astrid");
-    let client = StationClient::new(client_config(&yanked, dir.path()));
-    let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    let lock = LockRecord::from_publication(client.identity(), &yanked.record);
-    let yanked_result = client
-        .resolve(yanked.transport.clone(), &coordinate, &VersionReq::STAR)
+        .resolve_exact(fixture.transport, &coordinate, &version)
         .await;
     assert!(matches!(
-        yanked_result,
-        Err(Error::Protocol(StationError::NoMatchingPublication { .. }))
-    ));
-    let resolved = client
-        .resolve_with_lock(yanked.transport, &coordinate, &VersionReq::STAR, &lock)
-        .await
-        .unwrap();
-    assert!(resolved.state.is_yanked());
-
-    let revoked_dir = tempdir().unwrap();
-    let revoked = fixture("revoked", "astrid");
-    let revoked_client = StationClient::new(client_config(&revoked, revoked_dir.path()));
-    let revoked_lock =
-        LockRecord::from_publication(&revoked_client.identity().clone(), &revoked.record);
-    assert!(matches!(
-        revoked_client
-            .resolve_with_lock(
-                revoked.transport,
-                &coordinate,
-                &VersionReq::STAR,
-                &revoked_lock,
-            )
-            .await,
-        Err(Error::Protocol(StationError::LockedPublicationRevoked(_)))
+        result,
+        Err(Error::EventReplay(v2::Error::EventsMissing))
     ));
 }
 
 #[tokio::test]
-async fn offline_exact_lock_requires_explicit_allow_expired_and_uses_atomic_cache() {
+async fn prerelease_resolve_rejects_repository_without_authenticated_events() {
     let dir = tempdir().unwrap();
     let fixture = fixture("active", "astrid");
     let client = StationClient::new(client_config(&fixture, dir.path()));
     let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    let resolved = client
-        .resolve(fixture.transport.clone(), &coordinate, &VersionReq::STAR)
-        .await
-        .unwrap();
-    let lock = LockRecord::from_publication(client.identity(), &resolved.record);
+    let result = client
+        .resolve_prerelease(fixture.transport, &coordinate, &VersionReq::STAR)
+        .await;
     assert!(matches!(
-        client
-            .resolve_locked_offline(&lock, OfflinePolicy::RejectExpired)
-            .await,
-        Err(Error::OfflineExpiryRequired)
-    ));
-    let offline = client
-        .resolve_locked_offline(&lock, OfflinePolicy::AllowExpired)
-        .await
-        .unwrap();
-    assert_eq!(
-        offline.record.publication_digest(),
-        resolved.record.publication_digest()
-    );
-}
-
-#[tokio::test]
-async fn offline_replays_bounded_multi_hop_root_rotation_witness() {
-    let dir = tempdir().unwrap();
-    let fixture = rotated_fixture("active", "astrid", 3);
-    let client = StationClient::new(client_config(&fixture, dir.path()));
-    let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    let resolved = client
-        .resolve(fixture.transport, &coordinate, &VersionReq::STAR)
-        .await
-        .unwrap();
-    let lock = LockRecord::from_publication(client.identity(), &resolved.record);
-    let digest = lock.publication_digest();
-    let hex = digest.hex();
-    let chain_dir = dir
-        .path()
-        .join("cache")
-        .join(digest.algorithm().as_str())
-        .join(&hex[..2])
-        .join(format!("{hex}.witness"))
-        .join("root-chain");
-    let root_two = tokio::fs::read(chain_dir.join("2.json")).await.unwrap();
-    client
-        .resolve_locked_offline(&lock, OfflinePolicy::AllowExpired)
-        .await
-        .unwrap();
-
-    tokio::fs::remove_file(chain_dir.join("2.json"))
-        .await
-        .unwrap();
-    assert!(matches!(
-        client
-            .resolve_locked_offline(&lock, OfflinePolicy::AllowExpired)
-            .await,
-        Err(Error::CacheCorrupt { .. })
-    ));
-
-    tokio::fs::write(chain_dir.join("2.json"), root_two)
-        .await
-        .unwrap();
-    let root_three = tokio::fs::read(chain_dir.join("3.json")).await.unwrap();
-    tokio::fs::write(chain_dir.join("2.json"), root_three)
-        .await
-        .unwrap();
-    assert!(matches!(
-        client
-            .resolve_locked_offline(&lock, OfflinePolicy::AllowExpired)
-            .await,
-        Err(Error::Tuf(_) | Error::CacheCorrupt { .. })
-    ));
-}
-
-#[tokio::test]
-async fn offline_rejects_mutated_authenticated_shard_lifecycle() {
-    let dir = tempdir().unwrap();
-    let fixture = fixture("yanked", "astrid");
-    let client = StationClient::new(client_config(&fixture, dir.path()));
-    let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    let lock = LockRecord::from_publication(client.identity(), &fixture.record);
-    client
-        .resolve_with_lock(fixture.transport, &coordinate, &VersionReq::STAR, &lock)
-        .await
-        .unwrap();
-    let digest = lock.publication_digest();
-    let hex = digest.hex();
-    let witness = dir
-        .path()
-        .join("cache")
-        .join(digest.algorithm().as_str())
-        .join(&hex[..2])
-        .join(format!("{hex}.witness"));
-    assert!(
-        !dir.path()
-            .join("cache")
-            .join(digest.algorithm().as_str())
-            .join(&hex[..2])
-            .join(format!("{hex}.status.json"))
-            .exists()
-    );
-    let shard_path = witness.join("shard.json");
-    let mut shard = tokio::fs::read(&shard_path).await.unwrap();
-    let yanked = b"yanked";
-    let offset = shard
-        .windows(yanked.len())
-        .position(|window| window == yanked)
-        .unwrap();
-    shard[offset..offset + yanked.len()].copy_from_slice(b"active");
-    tokio::fs::write(&shard_path, shard).await.unwrap();
-    assert!(matches!(
-        client
-            .resolve_locked_offline(&lock, OfflinePolicy::AllowExpired)
-            .await,
-        Err(Error::Tuf(_) | Error::CacheCorrupt { .. })
-    ));
-}
-
-#[tokio::test]
-async fn stale_lock_does_not_fall_back_to_another_record() {
-    let dir = tempdir().unwrap();
-    let fixture = fixture("active", "astrid");
-    let client = StationClient::new(client_config(&fixture, dir.path()));
-    let stale = record("astrid", "2.0.0");
-    let lock = LockRecord::from_publication(client.identity(), &stale);
-    let coordinate: Coordinate = "@official/demo-capsule".parse().unwrap();
-    assert!(matches!(
-        client
-            .resolve_with_lock(fixture.transport, &coordinate, &VersionReq::STAR, &lock)
-            .await,
-        Err(Error::Protocol(StationError::LockMismatch(_)))
+        result,
+        Err(Error::EventReplay(v2::Error::EventsMissing))
     ));
 }
 
@@ -621,7 +414,12 @@ fn shard_parser_rejects_duplicate_mirror_locations() {
             "name": fixture.record.coordinate().name.as_str(),
             "version": fixture.record.version().to_string(),
             "release_digest": fixture.record.publication_digest().to_string(),
-            "object": format!("v1/{}", sparse_object_path_from_digest(fixture.record.publication_digest())),
+            "object": format!(
+                "records/{}/{}/{}.json",
+                fixture.record.coordinate().namespace,
+                fixture.record.coordinate().name,
+                fixture.record.version()
+            ),
             "status": "active",
             "authoritative": true,
             "artifact_locations": [location, location]
@@ -630,28 +428,5 @@ fn shard_parser_rejects_duplicate_mirror_locations() {
     assert!(matches!(
         IdentityShard::parse(&bytes, 1024 * 1024),
         Err(Error::ShardInvalid { .. })
-    ));
-}
-
-#[test]
-fn sealed_record_location_cannot_be_omitted_from_shard() {
-    let fixture = fixture("active", "astrid");
-    let entry = IdentityShardEntry {
-        identity: format!(
-            "{}@{}",
-            fixture.record.coordinate(),
-            fixture.record.version()
-        ),
-        coordinate: fixture.record.coordinate().clone(),
-        version: fixture.record.version().clone(),
-        release_digest: fixture.record.publication_digest().clone(),
-        object: sparse_object_path_from_digest(fixture.record.publication_digest()),
-        status: ShardStatus::Active,
-        authoritative: true,
-        artifact_locations: vec![MirrorUrl::new("https://mirror.example/capsule").unwrap()],
-    };
-    assert!(matches!(
-        prove_record(&fixture.identity, &entry, &fixture.record),
-        Err(Error::ArtifactLocationsMismatch { .. })
     ));
 }

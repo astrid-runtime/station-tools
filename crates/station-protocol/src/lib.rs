@@ -26,6 +26,19 @@ const PUBLICATION_SCHEMA_V1: &str = "station-v1";
 const EVENT_DOMAIN: &[u8] = b"astrid:station:event:v1\0";
 const EVENT_SCHEMA_V1: &str = "station-event-v1";
 
+/// Versioned publication-record types and canonical v2 commitments.
+pub mod publication_v2;
+
+pub use publication_v2::{
+    CapabilityProjectionV2, CapsuleArtifactV2, CapsuleContentRecord, CapsuleContentTree,
+    CapsuleTransportDigests, ComponentClaimsV2, EmbeddedProvenanceEvidence, IpcProjectionV2,
+    PUBLICATION_SCHEMA_V2, PackageClaimsV2, PublicationRecordV2, PublicationRecordV2Input,
+    SelectedTransportDigest, TransportAlgorithm, WitFileClaims,
+};
+
+mod lock_v2;
+pub use lock_v2::{LOCK_SCHEMA_V2, LockRecordV2};
+
 /// Errors returned by the Station domain types.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StationError {
@@ -679,6 +692,7 @@ impl<'de> Deserialize<'de> for Digest {
 
 /// The immutable artifact bytes referenced by a publication.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactDescriptor {
     size: u64,
     media_type: String,
@@ -803,6 +817,7 @@ impl ArtifactDescriptor {
 
 /// Publisher identity sealed into a publication.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublisherIdentity {
     #[serde(rename = "identity")]
     actor: ActorId,
@@ -892,6 +907,7 @@ pub struct SourceProvenance {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceProvenanceWire {
     repository_url: MirrorUrl,
     github_owner_id: u64,
@@ -1068,6 +1084,7 @@ pub struct RuntimeRequirements {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RuntimeRequirementsWire {
     runtime: String,
     abi: String,
@@ -1105,10 +1122,8 @@ impl RuntimeRequirements {
         let abi = abi.into();
         validate_reference_text(&runtime, "runtime requirement")?;
         validate_reference_text(&abi, "ABI requirement")?;
-        let mut projection = Vec::new();
-        put_text(&mut projection, &runtime);
-        put_text(&mut projection, &abi);
-        Self::new_with_digest(runtime, abi, Digest::blake3(&projection))
+        let digest = runtime_digest(&runtime, &abi);
+        Self::new_with_digest(runtime, abi, digest)
     }
 
     /// Creates runtime/ABI requirements with their effective digest.
@@ -1128,6 +1143,21 @@ impl RuntimeRequirements {
         })
     }
 
+    /// Recomputes the runtime/ABI commitment and rejects stale supplied data.
+    ///
+    /// The v1 record API historically exposed `new_with_digest` for migration
+    /// fixtures, so that constructor remains source-compatible. V2 sealing
+    /// calls this explicit validation before accepting the nested claim.
+    pub fn verify(&self) -> StationResult<()> {
+        let expected = runtime_digest(&self.runtime, &self.abi);
+        if self.digest != expected {
+            return Err(StationError::InvalidEvent(
+                "runtime requirements digest mismatch",
+            ));
+        }
+        Ok(())
+    }
+
     /// Runtime requirement string.
     pub fn runtime(&self) -> &str {
         &self.runtime
@@ -1144,8 +1174,16 @@ impl RuntimeRequirements {
     }
 }
 
+fn runtime_digest(runtime: &str, abi: &str) -> Digest {
+    let mut projection = Vec::new();
+    put_text(&mut projection, runtime);
+    put_text(&mut projection, abi);
+    Digest::blake3(&projection)
+}
+
 /// Embedded package identity asserted by the component itself.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbeddedPackageIdentity {
     coordinate: Coordinate,
     version: CanonicalSemVer,
@@ -1187,6 +1225,7 @@ pub struct DependencySpec {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DependencySpecWire {
     coordinate: Coordinate,
     requirement: String,
@@ -1261,6 +1300,7 @@ pub struct CapabilityClaims {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CapabilityClaimsWire {
     capabilities: Vec<String>,
     effective_ipc_digest: Digest,
@@ -1358,6 +1398,7 @@ pub struct DependencyClaims {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DependencyClaimsWire {
     dependencies: Vec<DependencySpec>,
     digest: Digest,
@@ -1389,20 +1430,9 @@ impl<'de> Deserialize<'de> for DependencyClaims {
 impl DependencyClaims {
     /// Creates a sorted, unique dependency graph.
     pub fn new(dependencies: Vec<DependencySpec>) -> StationResult<Self> {
-        let mut dependencies = dependencies;
-        dependencies.sort_by(|left, right| {
-            left.coordinate
-                .cmp(&right.coordinate)
-                .then_with(|| left.requirement.cmp(&right.requirement))
-                .then_with(|| left.optional.cmp(&right.optional))
-        });
-        let mut projection = Vec::new();
-        for dependency in &dependencies {
-            put_text(&mut projection, &dependency.coordinate.to_string());
-            put_text(&mut projection, &dependency.requirement);
-            projection.push(u8::from(dependency.optional));
-        }
-        Self::new_with_digest(dependencies, Digest::blake3(&projection))
+        let dependencies = canonical_dependencies(dependencies)?;
+        let digest = dependency_digest(&dependencies);
+        Self::new_with_digest(dependencies, digest)
     }
 
     /// Creates a dependency graph with its effective declaration digest.
@@ -1425,6 +1455,23 @@ impl DependencyClaims {
         })
     }
 
+    /// Recomputes the dependency declaration commitment and rejects stale
+    /// supplied data. V2 sealing invokes this before admission.
+    pub fn verify(&self) -> StationResult<()> {
+        let canonical = canonical_dependencies(self.dependencies.clone())?;
+        if canonical != self.dependencies {
+            return Err(StationError::InvalidEvent(
+                "dependency claims are not in canonical order",
+            ));
+        }
+        if dependency_digest(&canonical) != self.digest {
+            return Err(StationError::InvalidEvent(
+                "dependency claims digest mismatch",
+            ));
+        }
+        Ok(())
+    }
+
     /// Sorted dependency edges.
     pub fn dependencies(&self) -> &[DependencySpec] {
         &self.dependencies
@@ -1436,8 +1483,34 @@ impl DependencyClaims {
     }
 }
 
+fn canonical_dependencies(
+    mut dependencies: Vec<DependencySpec>,
+) -> StationResult<Vec<DependencySpec>> {
+    dependencies.sort_by(|left, right| {
+        left.coordinate
+            .cmp(&right.coordinate)
+            .then_with(|| left.requirement.cmp(&right.requirement))
+            .then_with(|| left.optional.cmp(&right.optional))
+    });
+    if dependencies.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(StationError::InvalidEvent("duplicate dependency"));
+    }
+    Ok(dependencies)
+}
+
+fn dependency_digest(dependencies: &[DependencySpec]) -> Digest {
+    let mut projection = Vec::new();
+    for dependency in dependencies {
+        put_text(&mut projection, &dependency.coordinate.to_string());
+        put_text(&mut projection, &dependency.requirement);
+        projection.push(u8::from(dependency.optional));
+    }
+    Digest::blake3(&projection)
+}
+
 /// Typed package projection sealed into a publication record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackageClaims {
     embedded_identity: EmbeddedPackageIdentity,
     manifest_digest: Digest,
@@ -1517,6 +1590,7 @@ pub struct BuildProvenance {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BuildProvenanceWire {
     predicate_type: String,
     statement_digest: Digest,
@@ -2352,6 +2426,7 @@ pub enum PublicationClassification {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PublicationWire {
     schema: SchemaVersion,
     station_id: StationId,
@@ -2367,6 +2442,7 @@ struct PublicationWire {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArtifactWire {
     digests: Vec<Digest>,
     size: u64,
@@ -2375,6 +2451,7 @@ struct ArtifactWire {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PackageWire {
     embedded_identity: EmbeddedPackageIdentity,
     manifest_digest: Digest,
@@ -2390,12 +2467,14 @@ struct PackageWire {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PublisherWire {
     identity: ActorId,
     signing_key: Digest,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceWire {
     repository_url: MirrorUrl,
     github_owner_id: u64,
@@ -2408,6 +2487,7 @@ struct SourceWire {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProvenanceWire {
     predicate_type: String,
     statement_digest: Digest,
@@ -4644,6 +4724,9 @@ pub type LockfileEntry = LockRecord;
 
 /// Compatibility alias for a publication identity digest.
 pub type PublicationDigest = Digest;
+
+mod event_v2;
+pub use event_v2::*;
 
 #[cfg(test)]
 mod tests;

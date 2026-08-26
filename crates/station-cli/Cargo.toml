@@ -34,3 +34,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thr
 toml = { workspace = true }
 tough = { workspace = true, features = ["http"] }
 url = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
+olpc-cjson = "0.1.4"
+tar = { workspace = true }

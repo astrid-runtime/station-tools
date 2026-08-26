@@ -2,12 +2,14 @@
 
 use astrid_station_client::{ClientConfig, ResolvedPublication, StationClient};
 use astrid_station_protocol::{
-    CanonicalSemVer, Coordinate, Digest, DigestAlgorithm, LockRecord, StationId, StationIdentity,
-    TrustRootFingerprint,
+    CanonicalSemVer, Coordinate, Digest, DigestAlgorithm, LockRecordV2, PublicationRecordV2,
+    StationId, StationIdentity, TrustRootFingerprint,
 };
+#[cfg(test)]
+use astrid_station_tuf::MemoryTransport;
 use astrid_station_tuf::{OfflinePolicy, TrustConfig, VerificationMode};
 use futures::StreamExt;
-use sha2::{Digest as Sha2Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,7 +30,7 @@ pub struct Resolution {
     /// Verified publication and lifecycle state.
     pub publication: ResolvedPublication,
     /// Immutable lock derived from the verified record.
-    pub lock: LockRecord,
+    pub lock: LockRecordV2,
     /// True only for an explicit exact-lock cache read that allowed expired metadata.
     pub offline_expiry_allowed: bool,
 }
@@ -48,6 +50,14 @@ fn transport() -> tough::HttpTransport {
         .build()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TRANSPORT: std::cell::RefCell<Option<astrid_station_tuf::MemoryTransport>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_ARTIFACT_TRANSPORT: std::cell::RefCell<Option<MemoryTransport>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Resolve a coordinate from one explicitly named source.
 pub async fn resolve(
     store: &SourceStore,
@@ -56,8 +66,70 @@ pub async fn resolve(
     coordinate: &Coordinate,
     requirement: &semver::VersionReq,
     prerelease: bool,
-    lock: Option<&LockRecord>,
+    lock: Option<&LockRecordV2>,
 ) -> Result<Resolution, CliError> {
+    #[cfg(test)]
+    if let Some(test_transport) = TEST_TRANSPORT.with(|slot| slot.borrow().clone()) {
+        return resolve_with(
+            store,
+            paths,
+            source_id,
+            coordinate,
+            requirement,
+            prerelease,
+            lock,
+            || test_transport,
+        )
+        .await;
+    }
+    resolve_with(
+        store,
+        paths,
+        source_id,
+        coordinate,
+        requirement,
+        prerelease,
+        lock,
+        transport,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_transport(transport: astrid_station_tuf::MemoryTransport) {
+    TEST_TRANSPORT.with(|slot| *slot.borrow_mut() = Some(transport));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_transport() {
+    TEST_TRANSPORT.with(|slot| *slot.borrow_mut() = None);
+    TEST_ARTIFACT_TRANSPORT.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_artifact_transport(transport: MemoryTransport) {
+    TEST_ARTIFACT_TRANSPORT.with(|slot| *slot.borrow_mut() = Some(transport));
+}
+
+/// Resolve using an injected transport. Production callers use HTTP.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CLI resolve keeps source, coordinate, lock, and transport explicit"
+)]
+async fn resolve_with<T, F>(
+    store: &SourceStore,
+    paths: &StationPaths,
+    source_id: &str,
+    coordinate: &Coordinate,
+    requirement: &semver::VersionReq,
+    prerelease: bool,
+    lock: Option<&LockRecordV2>,
+    transport: F,
+) -> Result<Resolution, CliError>
+where
+    T: Transport + Clone + Send + Sync + 'static,
+    F: FnOnce() -> T,
+{
     let source = store.get(source_id)?;
     if !source.enabled {
         return Err(CliError::DisabledSource {
@@ -88,7 +160,7 @@ pub async fn resolve(
         }
         None => client.resolve(http, coordinate, requirement).await?,
     };
-    let lock = LockRecord::from_publication(&identity, &publication.record);
+    let lock = LockRecordV2::from_publication(&identity, &publication.record)?;
     Ok(Resolution {
         source,
         identity,
@@ -108,7 +180,7 @@ pub async fn resolve_offline(
     source_id: &str,
     coordinate: &Coordinate,
     requirement: &semver::VersionReq,
-    lock: &LockRecord,
+    lock: &LockRecordV2,
 ) -> Result<Resolution, CliError> {
     let source = store.get(source_id)?;
     if !source.enabled {
@@ -181,7 +253,7 @@ pub async fn resolve_exact(
     source_id: &str,
     coordinate: &Coordinate,
     version: &CanonicalSemVer,
-    lock: Option<&LockRecord>,
+    lock: Option<&LockRecordV2>,
 ) -> Result<Resolution, CliError> {
     let requirement = semver::VersionReq::parse(&format!("={version}")).map_err(|source| {
         CliError::InvalidInput {
@@ -203,9 +275,20 @@ pub async fn resolve_exact(
 
 /// Download one artifact locator anonymously and verify every sealed digest/size binding.
 pub async fn fetch_artifact(
-    publication: &astrid_station_protocol::PublicationRecord,
-    locations: &[astrid_station_protocol::MirrorUrl],
+    publication: &PublicationRecordV2,
     output: &Path,
+) -> Result<PathBuf, CliError> {
+    #[cfg(test)]
+    if let Some(test_transport) = TEST_ARTIFACT_TRANSPORT.with(|slot| slot.borrow().clone()) {
+        return fetch_artifact_with_transport(publication, output, &test_transport).await;
+    }
+    fetch_artifact_with_transport(publication, output, &transport()).await
+}
+
+async fn fetch_artifact_with_transport<T: Transport + ?Sized>(
+    publication: &PublicationRecordV2,
+    output: &Path,
+    http: &T,
 ) -> Result<PathBuf, CliError> {
     validate_output_path(output)?;
     if output.exists() {
@@ -220,9 +303,8 @@ pub async fn fetch_artifact(
         source,
     })?;
     restrict_directory(parent)?;
-    let http = transport();
     let mut last_error = None;
-    for location in locations {
+    for location in &publication.artifact().locations {
         let url = Url::parse(location.as_str()).map_err(|source| CliError::UrlParse {
             value: location.to_string(),
             message: source.to_string(),
@@ -231,11 +313,18 @@ pub async fn fetch_artifact(
             last_error = Some(CliError::InsecureUrl(location.to_string()));
             continue;
         }
-        match read_transport(&http, url.clone(), publication.artifact().size()).await {
+        match read_transport(http, url.clone(), publication.artifact().size).await {
             Ok(bytes) => match verify_artifact(publication, &bytes) {
                 Ok(()) => {
-                    atomic_write_private(output, &bytes)?;
-                    return Ok(output.to_path_buf());
+                    if let Err(error) = astrid_station_publish::verify_capsule_against_record_v2(
+                        &bytes,
+                        publication,
+                    ) {
+                        last_error = Some(CliError::Publish(error));
+                    } else {
+                        atomic_write_private(output, &bytes)?;
+                        return Ok(output.to_path_buf());
+                    }
                 }
                 Err(error) => last_error = Some(error),
             },
@@ -296,39 +385,32 @@ pub async fn read_transport<T: Transport + ?Sized>(
     Ok(bytes)
 }
 
-fn verify_artifact(
-    publication: &astrid_station_protocol::PublicationRecord,
-    bytes: &[u8],
-) -> Result<(), CliError> {
-    if bytes.len() as u64 != publication.artifact().size() {
+fn verify_artifact(publication: &PublicationRecordV2, bytes: &[u8]) -> Result<(), CliError> {
+    if bytes.len() as u64 != publication.artifact().size {
         return Err(CliError::Network {
             operation: "verify Station artifact".to_owned(),
             message: format!(
                 "length mismatch: expected {}, got {}",
-                publication.artifact().size(),
+                publication.artifact().size,
                 bytes.len()
             ),
         });
     }
-    for expected in publication.artifact().digests() {
-        let actual = match expected.algorithm() {
-            DigestAlgorithm::Sha256 => {
-                Digest::from_bytes(DigestAlgorithm::Sha256, Sha256::digest(bytes))?
-            }
-            DigestAlgorithm::Sha384 => {
-                Digest::from_bytes(DigestAlgorithm::Sha384, Sha384::digest(bytes))?
-            }
-            DigestAlgorithm::Sha512 => {
-                Digest::from_bytes(DigestAlgorithm::Sha512, Sha512::digest(bytes))?
-            }
-            DigestAlgorithm::Blake3 => Digest::blake3(bytes),
-        };
-        if actual != *expected {
-            return Err(CliError::DigestMismatch {
-                expected: expected.to_string(),
-                supplied: actual.to_string(),
-            });
-        }
+    let expected_sha256 = publication.artifact().transport.sha256();
+    let actual_sha256 = Digest::from_bytes(DigestAlgorithm::Sha256, Sha256::digest(bytes))?;
+    if actual_sha256 != *expected_sha256 {
+        return Err(CliError::DigestMismatch {
+            expected: expected_sha256.to_string(),
+            supplied: actual_sha256.to_string(),
+        });
+    }
+    let expected_blake3 = publication.artifact().transport.blake3();
+    let actual_blake3 = Digest::blake3(bytes);
+    if actual_blake3 != *expected_blake3 {
+        return Err(CliError::DigestMismatch {
+            expected: expected_blake3.to_string(),
+            supplied: actual_blake3.to_string(),
+        });
     }
     Ok(())
 }
@@ -465,7 +547,7 @@ fn restrict_directory(path: &Path) -> Result<(), CliError> {
 }
 
 /// Read a lock file with its strict size bound.
-pub fn read_lock(path: &Path) -> Result<LockRecord, CliError> {
+pub fn read_lock(path: &Path) -> Result<LockRecordV2, CliError> {
     crate::model::validate_path(path, "lock")?;
     let metadata = fs::symlink_metadata(path).map_err(|source| CliError::Io {
         path: path.to_path_buf(),
@@ -495,7 +577,7 @@ pub fn read_lock(path: &Path) -> Result<LockRecord, CliError> {
 }
 
 /// Persist a source-bound lock atomically and privately.
-pub fn write_lock(path: &Path, lock: &LockRecord) -> Result<(), CliError> {
+pub fn write_lock(path: &Path, lock: &LockRecordV2) -> Result<(), CliError> {
     let bytes = serde_json::to_vec_pretty(lock).map_err(|source| CliError::Serialize {
         message: source.to_string(),
     })?;
@@ -508,17 +590,63 @@ mod tests {
     use super::*;
     use crate::model::{PinnedRoot, root_fingerprint};
     use crate::storage::{SourceStore, StationPaths, build_source};
-    use astrid_station_protocol::LockRecord;
+    use astrid_station_protocol::{LockRecord, LockRecordV2, PublicationRecord};
     use std::sync::atomic::Ordering;
-    use tempfile::tempdir;
+    use tempfile::{tempdir, tempdir_in};
+
+    #[test]
+    fn read_lock_roundtrips_v2_and_rejects_non_v2_wire() {
+        let dir = tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let publication = crate::failclosed::sample_record();
+        let identity = StationIdentity::new(
+            publication.station_id().clone(),
+            TrustRootFingerprint::new(Digest::blake3(b"network-lock-root")),
+        );
+        let lock = LockRecordV2::from_publication(&identity, &publication).unwrap();
+        let valid = dir.path().join("valid.lock.json");
+        write_lock(&valid, &lock).unwrap();
+        assert_eq!(read_lock(&valid).unwrap(), lock);
+
+        let mut unknown = serde_json::to_value(&lock).unwrap();
+        unknown["unexpected"] = serde_json::json!(true);
+        let unknown_path = dir.path().join("unknown.lock.json");
+        fs::write(&unknown_path, serde_json::to_vec(&unknown).unwrap()).unwrap();
+        let error = read_lock(&unknown_path).expect_err("unknown lock field was accepted");
+        assert!(matches!(error, CliError::Json { .. }));
+
+        let mut wrong = serde_json::to_value(&lock).unwrap();
+        wrong["schema"] = serde_json::json!("station-v1");
+        let wrong_path = dir.path().join("wrong.lock.json");
+        fs::write(&wrong_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        let error = read_lock(&wrong_path).expect_err("wrong lock schema was accepted");
+        assert!(matches!(error, CliError::Json { .. }));
+
+        let mut missing = serde_json::to_value(&lock).unwrap();
+        missing.as_object_mut().unwrap().remove("schema");
+        let missing_path = dir.path().join("missing.lock.json");
+        fs::write(&missing_path, serde_json::to_vec(&missing).unwrap()).unwrap();
+        let error = read_lock(&missing_path).expect_err("missing lock schema was accepted");
+        assert!(matches!(error, CliError::Json { .. }));
+
+        let legacy: PublicationRecord = serde_json::from_str(include_str!(
+            "../../station-protocol/tests/fixtures/valid-publication.json"
+        ))
+        .unwrap();
+        let legacy_identity = StationIdentity::new(
+            legacy.station_id().clone(),
+            TrustRootFingerprint::new(Digest::blake3(b"legacy-lock-root")),
+        );
+        let legacy_lock = LockRecord::from_publication(&legacy_identity, &legacy);
+        let legacy_path = dir.path().join("legacy.lock.json");
+        fs::write(&legacy_path, serde_json::to_vec(&legacy_lock).unwrap()).unwrap();
+        let error = read_lock(&legacy_path).expect_err("v1 lock was accepted as v2 authority");
+        assert!(matches!(error, CliError::Json { .. }));
+    }
 
     #[test]
     fn artifact_digest_verification_rejects_same_size_tampering() {
-        let publication: astrid_station_protocol::PublicationRecord = serde_json::from_str(
-            include_str!("../../station-protocol/tests/fixtures/valid-publication.json"),
-        )
-        .unwrap();
-        let bytes = vec![0_u8; publication.artifact().size() as usize];
+        let publication = crate::failclosed::sample_record();
+        let bytes = vec![0_u8; publication.artifact().size as usize];
         let error = verify_artifact(&publication, &bytes).expect_err("tampered artifact accepted");
         assert!(matches!(error, CliError::DigestMismatch { .. }));
     }
@@ -575,17 +703,14 @@ mod tests {
         .unwrap();
         let identity = source_identity(&configured).unwrap();
         store.add(configured).unwrap();
-        let publication: astrid_station_protocol::PublicationRecord = serde_json::from_str(
-            include_str!("../../station-protocol/tests/fixtures/valid-publication.json"),
-        )
-        .unwrap();
-        let lock = LockRecord::from_publication(&identity, &publication);
+        let publication = crate::failclosed::sample_record();
+        let lock = LockRecordV2::from_publication(&identity, &publication).unwrap();
         HTTP_TRANSPORT_BUILDS.store(0, Ordering::SeqCst);
         let error = resolve_offline(
             &store,
             &paths,
             "astrid",
-            publication.coordinate(),
+            &publication.key().coordinate,
             &semver::VersionReq::STAR,
             &lock,
         )

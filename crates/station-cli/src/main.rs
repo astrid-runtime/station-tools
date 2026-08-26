@@ -10,12 +10,19 @@
 
 mod model;
 mod network;
+mod recovery;
 mod storage;
+mod v2;
 
-use astrid_station_protocol::StationError;
+#[cfg(test)]
+mod failclosed;
+
+use astrid_station_protocol::{
+    Ed25519EventV2Verifier, StationError, StationId, StationIdentity, TrustRootFingerprint,
+};
+use astrid_station_tool::v2::{V2ValidationConfig, generate_v2_pages};
 use astrid_station_tool::{
-    CuratorReviewVerifier, SignConfig, ValidationConfig, ValidationOutcome, generate_pages,
-    sign_pages, validate_trees,
+    SignConfig, ValidationOutcome, generate_pages, sign_pages_async, validate_trees,
 };
 use clap::{Args, Parser, Subcommand};
 use std::fs::{self, File};
@@ -226,6 +233,11 @@ enum Command {
     Publish(PublishArgs),
     /// Prepare one authorization-bound lifecycle event offline.
     Event(EventArgs),
+    /// Prepare or assemble an offline frozen-namespace recovery ceremony.
+    Recovery {
+        #[command(subcommand)]
+        command: recovery::RecoveryCommand,
+    },
     /// Validate or generate/sign a Station repository tree.
     Repository {
         #[command(subcommand)]
@@ -535,6 +547,18 @@ enum RepositoryCommand {
         #[arg(long)]
         event_authorization: Option<String>,
     },
+    /// Validate event-v2/recovery objects and prepare unsigned canonical TUF inputs.
+    PrepareV2 {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = "astrid")]
+        station_id: String,
+        /// Exact tagged digest of the Station trust root.
+        #[arg(long)]
+        trust_root: String,
+    },
     /// Sign and verify a generated Pages tree.
     #[command(name = "sign-pages", visible_alias = "sign")]
     SignPages {
@@ -597,7 +621,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Install(args) => run_install(&cli, &store, &paths, args).await,
         Command::Publish(args) => run_publish(&cli, &store, args),
         Command::Event(args) => run_event(&cli, &store, args),
-        Command::Repository { command } => run_repository(&cli, command),
+        Command::Recovery { command } => recovery::run(command, cli.json),
+        Command::Repository { command } => run_repository(&cli, command).await,
     }
 }
 
@@ -769,7 +794,8 @@ async fn run_resolve(
     if let Some(path) = args.write_lock.as_deref() {
         network::write_lock(path, &resolved.lock)?;
     }
-    let value = serde_json::json!({ "source": resolved.source.id, "station": resolved.identity, "coordinate": resolved.publication.record.coordinate(), "version": resolved.publication.record.version(), "publication": resolved.publication.record, "publication_digest": resolved.lock.publication_digest(), "lock": resolved.lock, "artifact_locations": resolved.publication.artifact_locations, "offline": resolved.offline_expiry_allowed, "cached_metadata_expiry_allowed": resolved.offline_expiry_allowed });
+    let publication_key = resolved.publication.record.key();
+    let value = serde_json::json!({ "source": resolved.source.id, "station": resolved.identity, "coordinate": publication_key.coordinate, "version": publication_key.version, "publication": resolved.publication.record, "publication_digest": resolved.lock.publication_digest(), "lock": resolved.lock, "artifact_locations": resolved.publication.artifact_locations, "offline": resolved.offline_expiry_allowed, "cached_metadata_expiry_allowed": resolved.offline_expiry_allowed });
     if cli.json {
         println!(
             "{}",
@@ -829,16 +855,11 @@ async fn run_fetch(
         )
         .await?
     };
-    let output = network::fetch_artifact(
-        &resolved.publication.record,
-        &resolved.publication.artifact_locations,
-        &args.output,
-    )
-    .await?;
+    let output = network::fetch_artifact(&resolved.publication.record, &args.output).await?;
     if let Some(path) = args.write_lock.as_deref() {
         network::write_lock(path, &resolved.lock)?;
     }
-    let value = serde_json::json!({ "source": resolved.source.id, "version": resolved.publication.record.version(), "publication_digest": resolved.lock.publication_digest(), "output": output, "size": resolved.publication.record.artifact().size() });
+    let value = serde_json::json!({ "source": resolved.source.id, "version": resolved.publication.record.key().version, "publication_digest": resolved.lock.publication_digest(), "output": output, "size": resolved.publication.record.artifact().size });
     if cli.json {
         println!(
             "{}",
@@ -894,7 +915,15 @@ async fn run_install(
         )
         .await?
     };
-    let state = paths.source_state(&resolved.source.id).join("handoff");
+    let state = paths
+        .source_state(&resolved.source.id)
+        .join(v2::PRIVATE_HANDOFF_DIR);
+    if !v2::is_private_station_stage(&state) {
+        return Err(CliError::InvalidInput {
+            field: "install-stage",
+            message: "Station fetch must stage privately, not into Astrid CAS".to_owned(),
+        });
+    }
     model::reject_existing_symlink_ancestors(&state, "Station handoff")?;
     std::fs::create_dir_all(&state).map_err(|source| CliError::Io {
         path: state.clone(),
@@ -905,12 +934,7 @@ async fn run_install(
         "{}.capsule",
         resolved.lock.publication_digest().hex()
     ));
-    let path = network::fetch_artifact(
-        &resolved.publication.record,
-        &resolved.publication.artifact_locations,
-        &path,
-    )
-    .await?;
+    let path = network::fetch_artifact(&resolved.publication.record, &path).await?;
     if cli.json {
         println!(
             "{}",
@@ -1595,20 +1619,8 @@ fn reject_event_symlinks(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, CliError> {
-    let config = |station_id: String,
-                  policy: Option<String>|
-     -> Result<ValidationConfig, CliError> {
-        let config = ValidationConfig::default().with_station_id(station_id);
-        match policy.as_deref() {
-            None => Ok(config),
-            Some("curator-review") => Ok(config.with_authorization_verifier(CuratorReviewVerifier)),
-            Some(other) => Err(CliError::InvalidInput {
-                field: "event-authorization",
-                message: format!("unsupported policy {other:?}; use curator-review"),
-            }),
-        }
-    };
+async fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, CliError> {
+    let config = v2::repository_authorization_config;
     match command {
         RepositoryCommand::Validate {
             base,
@@ -1668,6 +1680,43 @@ fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, Cli
             }
             Ok(ExitCode::SUCCESS)
         }
+        RepositoryCommand::PrepareV2 {
+            input,
+            output,
+            station_id,
+            trust_root,
+        } => {
+            let station_id =
+                StationId::new(station_id).map_err(|source| CliError::InvalidInput {
+                    field: "station-id",
+                    message: source.to_string(),
+                })?;
+            let trust_root = TrustRootFingerprint::parse(&trust_root).map_err(|source| {
+                CliError::InvalidInput {
+                    field: "trust-root",
+                    message: source.to_string(),
+                }
+            })?;
+            let config = V2ValidationConfig::new(StationIdentity::new(station_id, trust_root))
+                .with_verifier(Ed25519EventV2Verifier::new());
+            let report = generate_v2_pages(&input, &output, &config)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|source| {
+                        CliError::Serialize {
+                            message: source.to_string(),
+                        }
+                    })?
+                );
+            } else {
+                println!(
+                    "prepared {} unsigned v2 target(s), including {} recovery policy activation(s), generation {}",
+                    report.target_count, report.recovery_activation_count, report.generation
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         RepositoryCommand::SignPages {
             input,
             output,
@@ -1686,7 +1735,7 @@ fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, Cli
             bootstrap_not_deployed,
             event_authorization,
         } => {
-            let report = sign_pages(
+            let report = sign_pages_async(
                 &input,
                 &output,
                 &SignConfig {
@@ -1705,7 +1754,8 @@ fn run_repository(cli: &Cli, command: RepositoryCommand) -> Result<ExitCode, Cli
                     bootstrap_not_deployed,
                     event_authorization,
                 },
-            )?;
+            )
+            .await?;
             if cli.json {
                 println!(
                     "{}",
@@ -1744,6 +1794,7 @@ mod tests {
             "install",
             "publish",
             "event",
+            "recovery",
             "repository",
         ] {
             assert!(help.contains(command), "top-level help omitted {command}");
@@ -1764,7 +1815,7 @@ mod tests {
             .expect("repository command")
             .render_help()
             .to_string();
-        for command in ["validate", "generate", "sign-pages"] {
+        for command in ["validate", "generate", "prepare-v2", "sign-pages"] {
             assert!(
                 repository_help.contains(command),
                 "repository help omitted {command}"
@@ -1780,6 +1831,59 @@ mod tests {
             .to_string();
         assert!(sign_help.contains("--bootstrap-not-deployed"));
         assert!(sign_help.contains("no prior deployment"));
+        let prepare_help = Cli::command()
+            .find_subcommand_mut("repository")
+            .expect("repository command")
+            .find_subcommand_mut("prepare-v2")
+            .expect("prepare-v2 command")
+            .render_long_help()
+            .to_string();
+        assert!(prepare_help.contains("--trust-root"));
+        assert!(prepare_help.contains("unsigned canonical TUF inputs"));
+        let recovery_help = Cli::command()
+            .find_subcommand_mut("recovery")
+            .expect("recovery command")
+            .render_help()
+            .to_string();
+        for command in ["prepare", "assemble"] {
+            assert!(
+                recovery_help.contains(command),
+                "recovery help omitted {command}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_v2_cli_writes_unsigned_canonical_inputs_only() {
+        let input = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("prepared");
+        let output_arg = output.to_string_lossy().into_owned();
+        let input_arg = input.path().to_string_lossy().into_owned();
+        let cli = Cli::try_parse_from([
+            "astrid-station",
+            "repository",
+            "prepare-v2",
+            "--input",
+            &input_arg,
+            "--output",
+            &output_arg,
+            "--station-id",
+            "astrid",
+            "--trust-root",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .unwrap();
+        let Command::Repository { command } = &cli.command else {
+            panic!("prepare-v2 did not parse as a repository command");
+        };
+        assert_eq!(
+            run_repository(&cli, command.clone()).await.unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(output.join("_tuf-input/targets.json").is_file());
+        assert!(output.join("_tuf-input/snapshot.json").is_file());
+        assert!(!output.join("metadata").exists());
     }
 
     #[test]

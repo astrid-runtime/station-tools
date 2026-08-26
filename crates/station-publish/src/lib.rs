@@ -11,21 +11,31 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read};
 use std::path::{Component as PathComponent, Path, PathBuf};
 
 use astrid_station_protocol::{
-    ArtifactDescriptor, BuildProvenance, CanonicalSemVer, CapabilityClaims, CapsuleName,
+    ArtifactDescriptor, BuildProvenance, CanonicalSemVer, CapabilityClaims, CapabilityProjectionV2,
+    CapsuleArtifactV2, CapsuleContentRecord, CapsuleContentTree, CapsuleName, ComponentClaimsV2,
     Coordinate, DependencyClaims, DependencySpec, Digest, DigestAlgorithm, EmbeddedPackageIdentity,
-    MirrorUrl, Namespace, PublicationClassification, PublicationKey, PublicationRecord,
-    PublisherIdentity, RuntimeRequirements, SourceProvenance, StationError, StationId,
+    EmbeddedProvenanceEvidence, IpcProjectionV2, MirrorUrl, Namespace, PackageClaimsV2,
+    PublicationClassification, PublicationKey, PublicationRecord, PublicationRecordV2,
+    PublicationRecordV2Input, PublisherIdentity, RuntimeRequirements, SourceProvenance,
+    StationError, StationId, WitFileClaims,
 };
 use flate2::read::GzDecoder;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use tar::Archive;
-use tempfile::NamedTempFile;
 use thiserror::Error;
+
+mod manifest;
+mod output;
+mod v2;
+
+use manifest::{CapsuleManifestAdapter, manifest_digest, parse_capsule_manifest};
+pub use output::{WriteOutcome, write_submission};
+pub use v2::verify_capsule_against_record_v2;
+pub use v2::{EmptyPreflightV2, PreparedPublicationV2, PublicationPreflightV2, prepare_v2};
 
 const MEDIA_TYPE: &str = "application/vnd.astrid.capsule";
 const PACKAGE_DOMAIN: &[u8] = b"astrid:station:package-claims:v1\0";
@@ -33,170 +43,8 @@ const COMPONENT_SET_DOMAIN: &[u8] = b"astrid:station:component-set:v1\0";
 const CAPABILITY_DOMAIN: &[u8] = b"astrid:station:capability-claims:v1\0";
 const IPC_DOMAIN: &[u8] = b"astrid:station:ipc-claims:v1\0";
 const WIT_DOMAIN: &[u8] = b"astrid:station:wit-claims:v1\0";
+const CAPSULE_PROVENANCE_FILE: &str = "Capsule.provenance.json";
 
-#[derive(Debug, Deserialize)]
-struct StationManifest {
-    package: PackageManifest,
-    #[serde(default, rename = "component")]
-    components: Vec<ComponentManifest>,
-    #[serde(default)]
-    imports: BTreeMap<String, BTreeMap<String, ImportManifest>>,
-    #[serde(default, rename = "publish")]
-    publishes: BTreeMap<String, toml::Value>,
-    #[serde(default, rename = "subscribe")]
-    subscribes: BTreeMap<String, toml::Value>,
-    #[serde(default)]
-    capabilities: CapabilitiesManifest,
-}
-
-#[derive(Debug, Deserialize)]
-struct PackageManifest {
-    name: String,
-    version: String,
-    #[serde(rename = "astrid-version")]
-    astrid_version: Option<String>,
-    repository: Option<String>,
-    publish: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ComponentManifest {
-    #[serde(rename = "file", alias = "entrypoint")]
-    path: PathBuf,
-    #[serde(default)]
-    capabilities: Option<CapabilitiesManifest>,
-}
-
-#[derive(Debug)]
-struct ImportManifest {
-    version: semver::VersionReq,
-    optional: bool,
-}
-
-impl<'de> Deserialize<'de> for ImportManifest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Short(String),
-            Full {
-                version: String,
-                #[serde(default)]
-                optional: bool,
-            },
-        }
-        let (version, optional) = match Raw::deserialize(deserializer)? {
-            Raw::Short(version) => (version, false),
-            Raw::Full { version, optional } => (version, optional),
-        };
-        let version = semver::VersionReq::parse(&version).map_err(|error| {
-            serde::de::Error::custom(format!("invalid semver requirement {version:?}: {error}"))
-        })?;
-        Ok(Self { version, optional })
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct CapabilitiesManifest {
-    #[serde(default)]
-    uplink: bool,
-    #[serde(default)]
-    net: Vec<String>,
-    #[serde(default)]
-    kv: Vec<String>,
-    #[serde(default)]
-    fs_read: Vec<String>,
-    #[serde(default)]
-    fs_write: Vec<String>,
-    #[serde(default)]
-    host_process: Vec<String>,
-    #[serde(default)]
-    allow_persistent: bool,
-    #[serde(default)]
-    net_bind: Vec<String>,
-    #[serde(default)]
-    net_connect: Vec<String>,
-    #[serde(default)]
-    identity: Vec<String>,
-    #[serde(default)]
-    allow_prompt_injection: bool,
-}
-
-impl CapabilitiesManifest {
-    fn held_names(&self) -> Vec<String> {
-        let value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
-        let Some(fields) = value.as_object() else {
-            return Vec::new();
-        };
-        let mut names = fields
-            .iter()
-            .filter_map(|(name, value)| match value {
-                serde_json::Value::Bool(true) => Some(name.clone()),
-                serde_json::Value::Array(values) if !values.is_empty() => Some(name.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        names
-    }
-
-    fn merge_component(&mut self, component: &Self) {
-        // Match Astrid's CapabilitiesDef::merge_from semantics exhaustively.
-        self.uplink |= component.uplink;
-        self.fs_read.extend(component.fs_read.iter().cloned());
-        self.fs_write.extend(component.fs_write.iter().cloned());
-        self.host_process
-            .extend(component.host_process.iter().cloned());
-        self.net.extend(component.net.iter().cloned());
-        self.kv.extend(component.kv.iter().cloned());
-        self.net_bind.extend(component.net_bind.iter().cloned());
-        self.net_connect
-            .extend(component.net_connect.iter().cloned());
-        self.identity.extend(component.identity.iter().cloned());
-        self.allow_persistent |= component.allow_persistent;
-        self.allow_prompt_injection |= component.allow_prompt_injection;
-    }
-
-    fn normalize(&mut self) {
-        for values in [
-            &mut self.net,
-            &mut self.kv,
-            &mut self.fs_read,
-            &mut self.fs_write,
-            &mut self.host_process,
-            &mut self.net_bind,
-            &mut self.net_connect,
-            &mut self.identity,
-        ] {
-            values.sort_unstable();
-            values.dedup();
-        }
-    }
-
-    fn canonical_digest(&self) -> Digest {
-        let mut bytes = CAPABILITY_DOMAIN.to_vec();
-        put_u64(&mut bytes, 11);
-        put_capability_flag(&mut bytes, "uplink", self.uplink);
-        put_capability_values(&mut bytes, "net", &self.net);
-        put_capability_values(&mut bytes, "kv", &self.kv);
-        put_capability_values(&mut bytes, "fs_read", &self.fs_read);
-        put_capability_values(&mut bytes, "fs_write", &self.fs_write);
-        put_capability_values(&mut bytes, "host_process", &self.host_process);
-        put_capability_flag(&mut bytes, "allow_persistent", self.allow_persistent);
-        put_capability_values(&mut bytes, "net_bind", &self.net_bind);
-        put_capability_values(&mut bytes, "net_connect", &self.net_connect);
-        put_capability_values(&mut bytes, "identity", &self.identity);
-        put_capability_flag(
-            &mut bytes,
-            "allow_prompt_injection",
-            self.allow_prompt_injection,
-        );
-        Digest::blake3(&bytes)
-    }
-}
 /// Maximum compressed archive bytes accepted by offline preparation.
 pub const MAX_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum decompressed bytes retained across archive entries.
@@ -391,14 +239,14 @@ impl PublicationPreflight for FilePreflight {
 /// Classification result and not-yet-written publication document.
 #[derive(Clone, Debug)]
 pub struct PreparedPublication {
-    record: PublicationRecord,
-    classification: PublicationClassification,
-    output_path: PathBuf,
-    artifact_path: PathBuf,
-    artifact_output_path: PathBuf,
-    artifact_bytes: Vec<u8>,
-    station_base: MirrorUrl,
-    output_dir: PathBuf,
+    pub(crate) record: PublicationRecord,
+    pub(crate) classification: PublicationClassification,
+    pub(crate) output_path: PathBuf,
+    pub(crate) artifact_path: PathBuf,
+    pub(crate) artifact_output_path: PathBuf,
+    pub(crate) artifact_bytes: Vec<u8>,
+    pub(crate) station_base: MirrorUrl,
+    pub(crate) output_dir: PathBuf,
 }
 
 impl PreparedPublication {
@@ -439,28 +287,9 @@ impl PreparedPublication {
     }
 
     /// Canonical JSON bytes for the typed publication record.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the typed record cannot be serialized.
     pub fn json_bytes(&self) -> Result<Vec<u8>, PublishError> {
         Ok(serde_json::to_vec_pretty(&self.record)?)
     }
-}
-
-/// Outcome from atomically writing a prepared record.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WriteOutcome {
-    /// A new record was atomically created at `path`.
-    Written {
-        /// Final record path.
-        path: PathBuf,
-    },
-    /// The existing record was byte-for-byte idempotent; no write occurred.
-    Idempotent {
-        /// Existing record path.
-        path: PathBuf,
-    },
 }
 
 /// Prepare a publication using a caller-supplied read-only preflight seam.
@@ -475,18 +304,21 @@ pub fn prepare<P: PublicationPreflight>(
 ) -> Result<PreparedPublication, PublishError> {
     validate_options(options)?;
     let entries = read_capsule_entries(&options.artifact_path)?;
+    validate_archive_manifest_tag(&entries)?;
     let manifest_bytes = entries
         .get("Capsule.toml")
         .ok_or_else(|| PublishError::Archive("archive is missing Capsule.toml".into()))?;
     let manifest_text = std::str::from_utf8(manifest_bytes)
         .map_err(|error| PublishError::Manifest(format!("Capsule.toml is not UTF-8: {error}")))?;
-    let manifest = toml::from_str::<StationManifest>(manifest_text)
-        .map_err(|error| PublishError::Manifest(error.to_string()))?;
+    let manifest = parse_capsule_manifest(manifest_text).map_err(PublishError::Manifest)?;
+    manifest
+        .validate_publishing_boundary()
+        .map_err(PublishError::Manifest)?;
     validate_manifest_identity(&manifest, options)?;
 
     let component_set_bytes = canonical_component_set_bytes(&entries, &manifest)?;
     let wit_bytes = canonical_wit_bytes(&entries)?;
-    let manifest_digest = Digest::blake3(manifest_bytes);
+    let manifest_digest = manifest_digest(manifest_bytes);
     let component_digest = Digest::blake3(&component_set_bytes);
     let wit_digest = Digest::blake3(&wit_bytes);
     let capabilities = derive_capabilities(&manifest)?;
@@ -513,9 +345,9 @@ pub fn prepare<P: PublicationPreflight>(
         manifest_digest,
         component_digest,
         wit_digest,
-        capabilities,
-        runtime,
-        dependencies,
+        capabilities.clone(),
+        runtime.clone(),
+        dependencies.clone(),
     );
     let artifact_bytes = fs::read(&options.artifact_path)?;
     let sha256 = Sha256::digest(&artifact_bytes);
@@ -554,6 +386,16 @@ pub fn prepare<P: PublicationPreflight>(
         package,
         provenance: options.provenance.clone(),
     })?;
+    verify_derived_commitments(
+        &record,
+        manifest_bytes,
+        &component_set_bytes,
+        &wit_bytes,
+        &capabilities,
+        &runtime,
+        &dependencies,
+        &artifact_bytes,
+    )?;
     let key = record.key();
     let existing = preflight.existing(&key)?;
     let classification = record.classify_against(existing.as_ref());
@@ -572,111 +414,6 @@ pub fn prepare<P: PublicationPreflight>(
         station_base: options.station_base.clone(),
         output_dir: options.output_dir.clone(),
     })
-}
-
-/// Atomically write a prepared publication.  A dry run must skip this
-/// function; it has no network path and never mutates an existing idempotent
-/// record.
-///
-/// # Errors
-///
-/// Returns an error when the output directory is unsafe, serialization fails,
-/// or an immutable record races with a different writer.
-pub fn write_submission(prepared: &PreparedPublication) -> Result<WriteOutcome, PublishError> {
-    write_artifact_object(prepared)?;
-    if prepared.classification == PublicationClassification::Idempotent {
-        return Ok(WriteOutcome::Idempotent {
-            path: prepared.output_path.clone(),
-        });
-    }
-    let parent = prepared
-        .output_path
-        .parent()
-        .ok_or_else(|| PublishError::Input("output path has no parent".into()))?;
-    reject_output_symlinks(&prepared.output_dir, parent)?;
-    fs::create_dir_all(parent)?;
-    reject_output_symlinks(&prepared.output_dir, parent)?;
-    let mut temporary = NamedTempFile::new_in(parent)?;
-    temporary.write_all(&prepared.json_bytes()?)?;
-    temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(&prepared.output_path) {
-        Ok(_) => {
-            // Persisting a record is a transaction: flush the containing
-            // directory so a power loss cannot leave a renamed-but-unlinked
-            // submission behind.
-            File::open(parent)?.sync_all()?;
-            Ok(WriteOutcome::Written {
-                path: prepared.output_path.clone(),
-            })
-        }
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            // A concurrent writer won the race.  Re-read and require exact
-            // idempotence rather than replacing another immutable record.
-            let existing = fs::read(&prepared.output_path)?;
-            let candidate = serde_json::from_slice::<PublicationRecord>(&existing)?;
-            if candidate == prepared.record {
-                Ok(WriteOutcome::Idempotent {
-                    path: prepared.output_path.clone(),
-                })
-            } else {
-                Err(PublishError::Equivocation(prepared.record.key()))
-            }
-        }
-        Err(error) => Err(PublishError::Io(error.error)),
-    }
-}
-
-fn write_artifact_object(prepared: &PreparedPublication) -> Result<(), PublishError> {
-    let parent = prepared
-        .artifact_output_path
-        .parent()
-        .ok_or_else(|| PublishError::Input("artifact output path has no parent".into()))?;
-    reject_output_symlinks(&prepared.output_dir, parent)?;
-    fs::create_dir_all(parent)?;
-    reject_output_symlinks(&prepared.output_dir, parent)?;
-
-    match fs::symlink_metadata(&prepared.artifact_output_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(PublishError::Input(format!(
-                "artifact object path is not a regular file: {}",
-                prepared.artifact_output_path.display()
-            )));
-        }
-        Ok(_) => {
-            let existing = fs::read(&prepared.artifact_output_path)?;
-            if existing == prepared.artifact_bytes {
-                return Ok(());
-            }
-            return Err(PublishError::Input(format!(
-                "content-addressed artifact object differs from prepared bytes: {}",
-                prepared.artifact_output_path.display()
-            )));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(PublishError::Io(error)),
-    }
-
-    let mut temporary = NamedTempFile::new_in(parent)?;
-    temporary.write_all(&prepared.artifact_bytes)?;
-    temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(&prepared.artifact_output_path) {
-        Ok(_) => {
-            File::open(parent)?.sync_all()?;
-            Ok(())
-        }
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = fs::read(&prepared.artifact_output_path)?;
-            if existing == prepared.artifact_bytes {
-                Ok(())
-            } else {
-                Err(PublishError::Input(format!(
-                    "content-addressed artifact object raced with different bytes: {}",
-                    prepared.artifact_output_path.display()
-                )))
-            }
-        }
-        Err(error) => Err(PublishError::Io(error.error)),
-    }
 }
 
 fn validate_options(options: &PublishOptions) -> Result<(), PublishError> {
@@ -708,7 +445,7 @@ fn validate_options(options: &PublishOptions) -> Result<(), PublishError> {
 }
 
 fn validate_manifest_identity(
-    manifest: &StationManifest,
+    manifest: &CapsuleManifestAdapter,
     options: &PublishOptions,
 ) -> Result<(), PublishError> {
     if manifest.package.publish == Some(false) {
@@ -756,35 +493,40 @@ fn validate_manifest_identity(
     Ok(())
 }
 
-fn derive_capabilities(manifest: &StationManifest) -> Result<CapabilityClaims, PublishError> {
-    let mut effective = manifest.capabilities.clone();
-    for component in &manifest.components {
-        if let Some(capabilities) = &component.capabilities {
-            effective.merge_component(capabilities);
-        }
-    }
-    effective.normalize();
+fn derive_capabilities(
+    manifest: &CapsuleManifestAdapter,
+) -> Result<CapabilityClaims, PublishError> {
+    let effective = manifest.effective_capabilities();
     let names = effective.held_names();
     let declaration_digest = effective.canonical_digest();
-    let mut ipc = Vec::new();
-    for topic in manifest.publishes.keys() {
-        ipc.push(("publish", topic.as_str()));
-    }
-    for topic in manifest.subscribes.keys() {
-        ipc.push(("subscribe", topic.as_str()));
-    }
-    ipc.sort_unstable();
-    let mut projection = IPC_DOMAIN.to_vec();
-    put_u64(&mut projection, ipc.len() as u64);
-    for (direction, topic) in ipc {
-        put_text(&mut projection, direction);
-        put_text(&mut projection, topic);
-    }
+    let projection = manifest.canonical_ipc_projection();
     CapabilityClaims::new_with_digests(names, Digest::blake3(&projection), declaration_digest)
         .map_err(PublishError::Protocol)
 }
 
-fn derive_dependencies(manifest: &StationManifest) -> Result<DependencyClaims, PublishError> {
+fn derive_capability_projection(
+    manifest: &CapsuleManifestAdapter,
+) -> Result<CapabilityProjectionV2, PublishError> {
+    let effective = manifest.effective_capabilities();
+    CapabilityProjectionV2::new(
+        effective.uplink,
+        effective.net,
+        effective.kv,
+        effective.fs_read,
+        effective.fs_write,
+        effective.host_process,
+        effective.allow_persistent,
+        effective.net_bind,
+        effective.net_connect,
+        effective.identity,
+        effective.allow_prompt_injection,
+    )
+    .map_err(PublishError::Protocol)
+}
+
+fn derive_dependencies(
+    manifest: &CapsuleManifestAdapter,
+) -> Result<DependencyClaims, PublishError> {
     let mut dependencies = Vec::new();
     for (namespace, interfaces) in &manifest.imports {
         let namespace = Namespace::new(namespace.clone())
@@ -838,6 +580,82 @@ fn package_digest(
     Digest::blake3(&bytes)
 }
 
+/// Recompute every publication-bound value immediately before handing the
+/// record to a caller. This keeps future refactors from accidentally copying a
+/// redundant digest or a caller-supplied alias into the immutable record.
+#[allow(clippy::too_many_arguments)]
+fn verify_derived_commitments(
+    record: &PublicationRecord,
+    manifest_bytes: &[u8],
+    component_set_bytes: &[u8],
+    wit_bytes: &[u8],
+    capabilities: &CapabilityClaims,
+    runtime: &RuntimeRequirements,
+    dependencies: &DependencyClaims,
+    artifact_bytes: &[u8],
+) -> Result<(), PublishError> {
+    let expected_manifest = manifest_digest(manifest_bytes);
+    if record.manifest_digest() != &expected_manifest {
+        return Err(PublishError::Manifest(
+            "record manifest digest does not match tagged Capsule.toml bytes".into(),
+        ));
+    }
+    let expected_component = Digest::blake3(component_set_bytes);
+    if record.component_digest() != &expected_component {
+        return Err(PublishError::Manifest(
+            "record component digest does not match archive component set".into(),
+        ));
+    }
+    let expected_wit = Digest::blake3(wit_bytes);
+    if record.wit_digest() != &expected_wit {
+        return Err(PublishError::Manifest(
+            "record WIT digest does not match archive WIT set".into(),
+        ));
+    }
+    if record.capabilities() != capabilities {
+        return Err(PublishError::Manifest(
+            "record capability commitments differ from Capsule.toml".into(),
+        ));
+    }
+    if record.runtime() != runtime {
+        return Err(PublishError::Manifest(
+            "record runtime/ABI commitment differs from caller claim".into(),
+        ));
+    }
+    if record.dependencies() != dependencies {
+        return Err(PublishError::Manifest(
+            "record dependency commitments differ from Capsule.toml".into(),
+        ));
+    }
+    let expected_package = package_digest(
+        record.coordinate(),
+        record.version(),
+        &expected_manifest,
+        &expected_component,
+        &expected_wit,
+        capabilities,
+        runtime,
+        dependencies,
+    );
+    if record.embedded_package().package_digest() != &expected_package {
+        return Err(PublishError::Manifest(
+            "record package digest does not match derived commitments".into(),
+        ));
+    }
+    let expected_blake3 = Digest::blake3(artifact_bytes);
+    let expected_sha256 =
+        Digest::from_bytes(DigestAlgorithm::Sha256, Sha256::digest(artifact_bytes))
+            .map_err(PublishError::Protocol)?;
+    let mut expected_artifact_digests = vec![expected_blake3, expected_sha256];
+    expected_artifact_digests.sort();
+    if record.artifact().digests() != expected_artifact_digests.as_slice() {
+        return Err(PublishError::Archive(
+            "record artifact digests do not match archive bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn read_capsule_entries(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, PublishError> {
     let compressed_size = fs::metadata(path)?.len();
     if compressed_size > MAX_ARCHIVE_BYTES {
@@ -846,7 +664,25 @@ fn read_capsule_entries(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, Publis
         )));
     }
     let file = File::open(path)?;
-    let mut archive = Archive::new(GzDecoder::new(file));
+    read_capsule_entries_from_reader(GzDecoder::new(file))
+}
+
+pub(crate) fn read_capsule_entries_from_bytes(
+    bytes: &[u8],
+) -> Result<BTreeMap<String, Vec<u8>>, PublishError> {
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(PublishError::Archive(format!(
+            "compressed archive is {} bytes; limit is {MAX_ARCHIVE_BYTES}",
+            bytes.len()
+        )));
+    }
+    read_capsule_entries_from_reader(GzDecoder::new(Cursor::new(bytes)))
+}
+
+fn read_capsule_entries_from_reader<R: Read>(
+    reader: R,
+) -> Result<BTreeMap<String, Vec<u8>>, PublishError> {
+    let mut archive = Archive::new(reader);
     let mut entries = BTreeMap::new();
     let mut total_size = 0_u64;
     let mut entry_count = 0_usize;
@@ -893,9 +729,36 @@ fn read_capsule_entries(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, Publis
         }
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
-        entries.insert(path, bytes);
+        if entries.insert(path.clone(), bytes).is_some() {
+            return Err(PublishError::Archive(format!(
+                "archive contains duplicate entry {path:?}"
+            )));
+        }
     }
     Ok(entries)
+}
+
+/// Require exactly one case-sensitive, tagged `Capsule.toml` archive entry.
+/// A second casing would otherwise let a producer and a consumer bind
+/// different manifest bytes while both believe they are reading the canonical
+/// file.
+fn validate_archive_manifest_tag(entries: &BTreeMap<String, Vec<u8>>) -> Result<(), PublishError> {
+    let candidates = entries
+        .keys()
+        .filter(|path| path.eq_ignore_ascii_case("Capsule.toml"))
+        .collect::<Vec<_>>();
+    match candidates.as_slice() {
+        [] => Err(PublishError::Archive(
+            "archive is missing tagged Capsule.toml".into(),
+        )),
+        [path] if path.as_str() == "Capsule.toml" => Ok(()),
+        [path] => Err(PublishError::Archive(format!(
+            "archive manifest entry {path:?} is not the tagged Capsule.toml path"
+        ))),
+        _ => Err(PublishError::Archive(
+            "archive contains multiple case variants of tagged Capsule.toml".into(),
+        )),
+    }
 }
 
 fn reject_output_symlinks(root: &Path, path: &Path) -> Result<(), PublishError> {
@@ -967,7 +830,11 @@ fn normalized_entry_path<R: Read>(entry: &tar::Entry<'_, R>) -> Result<String, P
                 let piece = piece
                     .to_str()
                     .ok_or_else(|| PublishError::Archive("archive path is not UTF-8".into()))?;
-                if piece.is_empty() || piece.contains('\\') || piece.contains('\0') {
+                if piece.is_empty()
+                    || piece.contains('\\')
+                    || piece.contains('\0')
+                    || piece.chars().any(char::is_control)
+                {
                     return Err(PublishError::Archive("unsafe archive path".into()));
                 }
                 pieces.push(piece);
@@ -991,7 +858,7 @@ fn normalized_entry_path<R: Read>(entry: &tar::Entry<'_, R>) -> Result<String, P
 
 fn canonical_component_set_bytes(
     entries: &BTreeMap<String, Vec<u8>>,
-    manifest: &StationManifest,
+    manifest: &CapsuleManifestAdapter,
 ) -> Result<Vec<u8>, PublishError> {
     let mut components = BTreeMap::new();
     for component in &manifest.components {
@@ -1003,6 +870,19 @@ fn canonical_component_set_bytes(
             return Err(PublishError::Archive(format!(
                 "component {path:?} is not a WebAssembly binary"
             )));
+        }
+        if let Some(expected) = &component.hash {
+            let expected = Digest::parse(expected).map_err(|error| {
+                PublishError::Manifest(format!(
+                    "component {path:?} hash is not an algorithm-tagged digest: {error}"
+                ))
+            })?;
+            let actual = Digest::blake3(bytes);
+            if expected.algorithm() != DigestAlgorithm::Blake3 || expected != actual {
+                return Err(PublishError::Manifest(format!(
+                    "component {path:?} hash does not match archive bytes"
+                )));
+            }
         }
         if components.insert(path.clone(), bytes).is_some() {
             return Err(PublishError::Manifest(format!(
@@ -1029,7 +909,10 @@ fn canonical_manifest_path(path: &Path) -> Result<String, PublishError> {
                 let piece = piece
                     .to_str()
                     .ok_or_else(|| PublishError::Manifest("component path is not UTF-8".into()))?;
-                if piece.is_empty() || piece.contains(['\\', '\0']) {
+                if piece.is_empty()
+                    || piece.contains(['\\', '\0'])
+                    || piece.chars().any(char::is_control)
+                {
                     return Err(PublishError::Manifest(
                         "component path contains an unsafe segment".into(),
                     ));
@@ -1102,460 +985,4 @@ pub fn canonical_json(prepared: &PreparedPublication) -> Result<String, PublishE
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use astrid_station_protocol::{ActorId, GitObjectId};
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Cursor;
-    use tar::Builder;
-
-    fn digest(seed: u8) -> Digest {
-        Digest::blake3(&[seed; 3])
-    }
-
-    fn archive_with_manifest(path: &Path, manifest: &str, entries: &[(&str, &[u8])]) {
-        let file = File::create(path).unwrap();
-        let encoder = GzEncoder::new(file, Compression::default());
-        let mut builder = Builder::new(encoder);
-        let mut files = vec![("Capsule.toml", manifest.as_bytes())];
-        files.extend_from_slice(entries);
-        for (name, bytes) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, name, Cursor::new(bytes))
-                .unwrap();
-        }
-        builder.into_inner().unwrap().finish().unwrap();
-    }
-
-    fn archive(path: &Path, publish: bool, component: &[u8]) {
-        let manifest = format!(
-            "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = {publish}\n\n[[component]]\nfile = \"demo.wasm\"\n\n[capabilities]\nnet = [\"example.com\"]\n\n[imports.astrid]\nfoo = \"^1.0\"\n\n[publish]\n\"demo/events\" = \"opaque\"\n"
-        );
-        archive_with_manifest(
-            path,
-            &manifest,
-            &[
-                ("demo.wasm", component),
-                ("wit/demo.wit", b"package demo:demo;".as_slice()),
-            ],
-        );
-    }
-
-    fn options(artifact: &Path, output: &Path) -> PublishOptions {
-        let station_id = StationId::new("public").unwrap();
-        let coordinate = Coordinate::new(
-            Namespace::new("demo").unwrap(),
-            CapsuleName::new("demo").unwrap(),
-        );
-        PublishOptions::new(
-            artifact,
-            station_id,
-            MirrorUrl::new("https://station.example/v1").unwrap(),
-            coordinate,
-            CanonicalSemVer::parse("1.2.3").unwrap(),
-            vec![MirrorUrl::new("https://station.example/artifacts/demo.capsule").unwrap()],
-            PublisherIdentity::new(ActorId::new("did:example:publisher").unwrap(), digest(1)),
-            SourceProvenance::new(
-                MirrorUrl::new("https://example.com/repo").unwrap(),
-                1,
-                2,
-                GitObjectId::new("a".repeat(40)).unwrap(),
-                GitObjectId::new("b".repeat(40)).unwrap(),
-                "v1.2.3",
-                None,
-                digest(2),
-            )
-            .unwrap(),
-            BuildProvenance::new(
-                "https://slsa.dev/provenance/v1",
-                digest(3),
-                MirrorUrl::new("https://builder.example/id").unwrap(),
-                "attestation-1",
-            )
-            .unwrap(),
-            "^0.10",
-            "component-model-v1",
-            output,
-        )
-    }
-
-    #[test]
-    fn prepares_and_classifies_idempotence_and_tamper() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("demo.capsule");
-        archive(&artifact, true, b"\0asm\x01\0\0\0");
-        let output = temp.path().join("out");
-        let options = options(&artifact, &output);
-        let first = prepare(&options, &EmptyPreflight).unwrap();
-        assert_eq!(first.classification(), PublicationClassification::New);
-        write_submission(&first).unwrap();
-        let artifact_hex = first
-            .record()
-            .artifact()
-            .digests()
-            .iter()
-            .find(|digest| digest.algorithm() == DigestAlgorithm::Blake3)
-            .unwrap()
-            .hex();
-        assert_eq!(
-            first.artifact_output_path(),
-            output.join(format!(
-                "artifacts/blake3/{}/{}.capsule",
-                &artifact_hex[..2],
-                artifact_hex
-            ))
-        );
-        assert_eq!(
-            fs::read(first.artifact_output_path()).unwrap(),
-            fs::read(&artifact).unwrap()
-        );
-        assert!(
-            first
-                .record()
-                .artifact()
-                .locations()
-                .iter()
-                .any(|location| {
-                    location.as_str()
-                        == format!(
-                            "https://station.example/v1/artifacts/blake3/{}/{}.capsule",
-                            &artifact_hex[..2],
-                            artifact_hex
-                        )
-                })
-        );
-        let second = prepare(&options, &FilePreflight::new(&output)).unwrap();
-        assert_eq!(
-            second.classification(),
-            PublicationClassification::Idempotent
-        );
-        fs::remove_file(second.artifact_output_path()).unwrap();
-        write_submission(&second).unwrap();
-        assert!(second.artifact_output_path().is_file());
-
-        archive(&artifact, true, b"\0asm\x01\0\0\x01");
-        let err = prepare(&options, &FilePreflight::new(&output)).unwrap_err();
-        assert!(matches!(err, PublishError::Equivocation(_)));
-    }
-
-    #[test]
-    fn content_addressed_artifact_never_overwrites_different_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("demo.capsule");
-        archive(&artifact, true, b"\0asm\x01\0\0\0");
-        let output = temp.path().join("out");
-        let prepared = prepare(&options(&artifact, &output), &EmptyPreflight).unwrap();
-        fs::create_dir_all(prepared.artifact_output_path().parent().unwrap()).unwrap();
-        fs::write(prepared.artifact_output_path(), b"different").unwrap();
-        let error = write_submission(&prepared).unwrap_err();
-        assert!(error.to_string().contains("differs from prepared bytes"));
-        assert!(!prepared.output_path().exists());
-    }
-
-    #[test]
-    fn missing_manifest_runtime_requires_explicit_unconstrained_runtime() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("mcp.capsule");
-        let manifest = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nrepository = \"https://example.com/repo\"\npublish = true\n";
-        archive_with_manifest(&artifact, manifest, &[]);
-
-        let mut constrained = options(&artifact, &temp.path().join("constrained"));
-        let error = prepare(&constrained, &EmptyPreflight).unwrap_err();
-        assert!(error.to_string().contains("requires explicit runtime `*`"));
-
-        constrained.runtime = "*".to_owned();
-        let prepared = prepare(&constrained, &EmptyPreflight).unwrap();
-        assert_eq!(prepared.record().runtime().runtime(), "*");
-    }
-
-    #[test]
-    fn component_set_is_order_independent_and_binds_every_component() {
-        let temp = tempfile::tempdir().unwrap();
-        let first_artifact = temp.path().join("first.capsule");
-        let reordered_artifact = temp.path().join("reordered.capsule");
-        let tampered_artifact = temp.path().join("tampered.capsule");
-        let invalid_artifact = temp.path().join("invalid.capsule");
-        let manifest_ab = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = true\n\n[[component]]\nfile = \"a.wasm\"\n\n[[component]]\nfile = \"b.wasm\"\n";
-        let manifest_ba = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = true\n\n[[component]]\nfile = \"b.wasm\"\n\n[[component]]\nfile = \"a.wasm\"\n";
-        let wasm_a = b"\0asm\x01\0\0\0".as_slice();
-        let wasm_b = b"\0asm\x01\0\0\x01".as_slice();
-        let wasm_b_changed = b"\0asm\x01\0\0\x02".as_slice();
-        let wit = b"package demo:demo;".as_slice();
-        archive_with_manifest(
-            &first_artifact,
-            manifest_ab,
-            &[
-                ("a.wasm", wasm_a),
-                ("b.wasm", wasm_b),
-                ("wit/demo.wit", wit),
-            ],
-        );
-        archive_with_manifest(
-            &reordered_artifact,
-            manifest_ba,
-            &[
-                ("b.wasm", wasm_b),
-                ("wit/demo.wit", wit),
-                ("a.wasm", wasm_a),
-            ],
-        );
-        archive_with_manifest(
-            &tampered_artifact,
-            manifest_ab,
-            &[
-                ("a.wasm", wasm_a),
-                ("b.wasm", wasm_b_changed),
-                ("wit/demo.wit", wit),
-            ],
-        );
-        archive_with_manifest(
-            &invalid_artifact,
-            manifest_ab,
-            &[
-                ("a.wasm", wasm_a),
-                ("b.wasm", b"not-wasm"),
-                ("wit/demo.wit", wit),
-            ],
-        );
-
-        let first = prepare(
-            &options(&first_artifact, &temp.path().join("out-first")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-        let reordered = prepare(
-            &options(&reordered_artifact, &temp.path().join("out-reordered")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-        let tampered = prepare(
-            &options(&tampered_artifact, &temp.path().join("out-tampered")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-        assert_eq!(
-            first.record().component_digest(),
-            reordered.record().component_digest()
-        );
-        assert_eq!(
-            first.record().component_digest().to_string(),
-            "blake3:22a3b528e67e7dfd1678e1b5d72d30ee5b80a73853757880c9b49322d1f54e80"
-        );
-        assert_ne!(
-            first.record().component_digest(),
-            tampered.record().component_digest()
-        );
-        let error = prepare(
-            &options(&invalid_artifact, &temp.path().join("out-invalid")),
-            &EmptyPreflight,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("not a WebAssembly binary"));
-    }
-
-    #[test]
-    fn duplicate_canonical_component_paths_are_rejected() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("duplicate.capsule");
-        let manifest = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = true\n\n[[component]]\nfile = \"demo.wasm\"\n\n[[component]]\nfile = \"./demo.wasm\"\n";
-        archive_with_manifest(&artifact, manifest, &[("demo.wasm", b"\0asm\x01\0\0\0")]);
-        let error = prepare(
-            &options(&artifact, &temp.path().join("out")),
-            &EmptyPreflight,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate canonical component path")
-        );
-    }
-
-    #[test]
-    fn zero_component_mcp_capsule_and_empty_wit_set_are_publishable() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("mcp.capsule");
-        let manifest = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = true\n\n[capabilities]\nhost_process = [\"npx\"]\n\n[[mcp_server]]\nid = \"filesystem\"\ntype = \"stdio\"\ncommand = \"npx\"\nargs = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]\n";
-        archive_with_manifest(&artifact, manifest, &[]);
-        let prepared = prepare(
-            &options(&artifact, &temp.path().join("out")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-
-        let mut empty_components = COMPONENT_SET_DOMAIN.to_vec();
-        put_u64(&mut empty_components, 0);
-        let mut empty_wit = WIT_DOMAIN.to_vec();
-        put_u64(&mut empty_wit, 0);
-        assert_eq!(
-            prepared.record().component_digest(),
-            &Digest::blake3(&empty_components)
-        );
-        assert_eq!(prepared.record().wit_digest(), &Digest::blake3(&empty_wit));
-        assert_eq!(
-            prepared.record().component_digest().to_string(),
-            "blake3:bb15f6c79122a4792a94df86e11ace2828c37e842156a7d5eab2f009fa76df66"
-        );
-        assert_eq!(
-            prepared.record().wit_digest().to_string(),
-            "blake3:891bb73f0dc290a09d790d6597d2a3dff4766a7e8ad6ef638b17bb362d264715"
-        );
-        assert_eq!(
-            prepared.record().capabilities().capabilities(),
-            &["host_process".to_owned()]
-        );
-    }
-
-    #[test]
-    fn component_capabilities_match_effective_core_merge_and_are_canonical() {
-        let temp = tempfile::tempdir().unwrap();
-        let first_artifact = temp.path().join("caps-first.capsule");
-        let reordered_artifact = temp.path().join("caps-reordered.capsule");
-        let changed_artifact = temp.path().join("caps-changed.capsule");
-        let first_manifest = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = true\n\n[capabilities]\nnet = [\"b.example\", \"a.example\", \"a.example\"]\n\n[[component]]\nfile = \"a.wasm\"\n[component.capabilities]\nfs_read = [\"/z\", \"/a\"]\n\n[[component]]\nfile = \"b.wasm\"\n[component.capabilities]\nfs_read = [\"/a\"]\n";
-        let reordered_manifest = "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nastrid-version = \"^0.10\"\nrepository = \"https://example.com/repo\"\npublish = true\n\n[capabilities]\nnet = [\"a.example\", \"b.example\"]\n\n[[component]]\nfile = \"b.wasm\"\n[component.capabilities]\nfs_read = [\"/a\"]\n\n[[component]]\nfile = \"a.wasm\"\n[component.capabilities]\nfs_read = [\"/a\", \"/z\"]\n";
-        let changed_manifest = reordered_manifest.replace("/z", "/y");
-        let wasm_a = b"\0asm\x01\0\0\0".as_slice();
-        let wasm_b = b"\0asm\x01\0\0\x01".as_slice();
-        let files = [("a.wasm", wasm_a), ("b.wasm", wasm_b)];
-        archive_with_manifest(&first_artifact, first_manifest, &files);
-        archive_with_manifest(&reordered_artifact, reordered_manifest, &files);
-        archive_with_manifest(&changed_artifact, &changed_manifest, &files);
-
-        let first = prepare(
-            &options(&first_artifact, &temp.path().join("out-first")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-        let reordered = prepare(
-            &options(&reordered_artifact, &temp.path().join("out-reordered")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-        let changed = prepare(
-            &options(&changed_artifact, &temp.path().join("out-changed")),
-            &EmptyPreflight,
-        )
-        .unwrap();
-        assert_eq!(
-            first.record().capabilities().capabilities(),
-            &["fs_read".to_owned(), "net".to_owned()]
-        );
-        assert_eq!(
-            first.record().capability_digest(),
-            reordered.record().capability_digest()
-        );
-        assert_ne!(
-            first.record().capability_digest(),
-            changed.record().capability_digest()
-        );
-        assert_eq!(
-            reordered.record().capabilities().capabilities(),
-            changed.record().capabilities().capabilities()
-        );
-    }
-
-    #[test]
-    fn effective_capability_projection_matches_cross_language_vector() {
-        let mut root = CapabilitiesManifest {
-            net: vec!["z.example".into(), "a.example".into()],
-            ..CapabilitiesManifest::default()
-        };
-        let component = CapabilitiesManifest {
-            uplink: true,
-            net: vec!["b.example".into(), "a.example".into()],
-            kv: vec!["cache".into()],
-            fs_read: vec!["/tmp".into()],
-            fs_write: vec!["/var/tmp".into()],
-            host_process: vec!["npx".into()],
-            allow_persistent: true,
-            net_bind: vec!["127.0.0.1:9000".into()],
-            net_connect: vec!["api.example".into()],
-            identity: vec!["sign".into()],
-            allow_prompt_injection: true,
-        };
-        root.merge_component(&component);
-        root.normalize();
-        assert_eq!(
-            root.held_names(),
-            [
-                "allow_persistent",
-                "allow_prompt_injection",
-                "fs_read",
-                "fs_write",
-                "host_process",
-                "identity",
-                "kv",
-                "net",
-                "net_bind",
-                "net_connect",
-                "uplink",
-            ]
-        );
-        assert_eq!(
-            root.canonical_digest().to_string(),
-            "blake3:70778083da243647f1c2338eec7c2cf0c24528be1d26ba7867967058a042b626"
-        );
-    }
-
-    #[test]
-    fn publish_false_is_rejected_before_claim_derivation() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("demo.capsule");
-        archive(&artifact, false, b"\0asm\x01\0\0\0");
-        let err = prepare(
-            &options(&artifact, &temp.path().join("out")),
-            &EmptyPreflight,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("publish = false"));
-    }
-
-    #[test]
-    fn archive_limits_fail_before_materializing_entries() {
-        let temp = tempfile::tempdir().unwrap();
-        let oversized = temp.path().join("oversized.capsule");
-        let file = File::create(&oversized).unwrap();
-        file.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
-        let err = read_capsule_entries(&oversized).unwrap_err();
-        assert!(err.to_string().contains("compressed archive"));
-
-        let entry_archive = temp.path().join("entry-limit.capsule");
-        let file = File::create(&entry_archive).unwrap();
-        let encoder = GzEncoder::new(file, Compression::default());
-        let mut builder = Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(MAX_ARCHIVE_ENTRY_BYTES + 1);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "too-large", Cursor::new(Vec::<u8>::new()))
-            .unwrap();
-        builder.into_inner().unwrap().finish().unwrap();
-        let err = read_capsule_entries(&entry_archive).unwrap_err();
-        assert!(err.to_string().contains("archive entry"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_output_parent_is_rejected() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = temp.path().join("demo.capsule");
-        archive(&artifact, true, b"\0asm\x01\0\0\0");
-        let output = temp.path().join("out");
-        let target = temp.path().join("target");
-        fs::create_dir_all(&target).unwrap();
-        fs::create_dir_all(&output).unwrap();
-        symlink(&target, output.join("records")).unwrap();
-        let prepared = prepare(&options(&artifact, &output), &EmptyPreflight).unwrap();
-        let err = write_submission(&prepared).unwrap_err();
-        assert!(err.to_string().contains("symlink"));
-    }
-}
+mod tests;
