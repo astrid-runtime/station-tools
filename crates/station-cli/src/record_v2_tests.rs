@@ -26,7 +26,7 @@ struct AdmittedFixture {
 }
 
 fn scratch() -> tempfile::TempDir {
-    tempdir_in(Path::new("/private/tmp")).unwrap()
+    tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
 
 fn fixture_client_config(fixture: &RepoFixture, dir: &Path) -> astrid_station_client::ClientConfig {

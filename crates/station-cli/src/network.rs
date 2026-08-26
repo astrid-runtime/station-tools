@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn read_lock_roundtrips_v2_and_rejects_non_v2_wire() {
-        let dir = tempdir_in(Path::new("/private/tmp")).unwrap();
+        let dir = tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let publication = crate::failclosed::sample_record();
         let identity = StationIdentity::new(
             publication.station_id().clone(),
